@@ -1,0 +1,158 @@
+# ============================================================
+#  HH AutoApply v2 — ПРИМЕР. Скопируй в profile.toml и заполни своё.
+#  Твои пожелания, веса скоринга и правила ответов
+#  После правки нажми в дашборде «Пересчитать» (сбор заново не нужен)
+# ============================================================
+
+[search]
+# Хост hh: hh.ru, tver.hh.ru и т.п.
+host = "hh.ru"
+# Поисковые запросы: каждый прогоняется отдельно, дубли склеиваются
+queries = [
+  "QA Engineer",
+  "Тестировщик",
+  "QA automation Playwright",
+]
+# Любые фильтры hh прямо из адресной строки поиска (area=113 — вся Россия, 1 — Москва)
+params = "area=113&items_on_page=100&order_by=publication_time"
+# Сколько страниц выдачи брать на каждый запрос
+pages_per_query = 3
+# Пауза между запросами к hh, мс (не долбим сайт)
+step_delay_ms = 1500
+# Сразу собирать вопросы анкет (+1 запрос на вакансию с анкетой), чтобы выгрузка для нейронки была с вопросами
+collect_questions = true
+
+[export]
+# Сколько вакансий в одном файле pipeline_*.json (как exportChunk в hh-vacinfo). 0 — всё одним файлом
+chunk = 50
+# Обрезка описания в выгрузке, символов (как в hh-vacinfo)
+description_max = 2500
+
+[me]
+salary_min_net = 150000      # ₽ на руки
+experience_years = 3
+city = "Москва"
+
+[scoring]
+# Базовый балл, к которому прибавляются/вычитаются веса ниже
+base = 30
+# Потолок суммы ПЛЮСОВ по названию и по навыкам (минусы не ограничены), чтобы всё не упиралось в 100
+title_cap = 15
+skill_cap = 30
+# Слова в НАЗВАНИИ — сразу «не подходит» (score 0), с причиной
+title_stop = ["геймдев", "gamedev", "game", "unity", "нагрузочн", "performance", "load test",
+              "стажер", "стажёр", "intern", "trainee", "разработчик", "developer", "аналитик", "analyst",
+              "support", "поддержк", "голос", "audio"]
+# Совпадение ключевых навыков вакансии с резюме: до стольких баллов
+resume_match_max = 15
+# Итоговый балл, если есть оценка нейронки: доля нейронки (0..1)
+llm_weight = 0.65
+
+# Слова в НАЗВАНИИ: вес
+[scoring.title_weights]
+"qa" = 12
+"тестиров" = 12
+"test" = 8
+"automation" = 6
+"автоматиз" = 6
+"middle" = 6
+"senior" = 4
+"lead" = 2
+"junior" = -25
+"mobile" = -20
+"мобильн" = -20
+"ios" = -25
+"android" = -25
+"1с" = -20
+"1c" = -20
+
+# Навыки (ищутся в ключевых навыках, требованиях и описании): вес
+[scoring.skill_weights]
+"playwright" = 12
+"api" = 6
+"rest" = 4
+"postman" = 5
+"sql" = 6
+"postgres" = 3
+"typescript" = 5
+"javascript" = 4
+"python" = 4
+"jira" = 1
+"git" = 1
+"ci/cd" = 3
+"docker" = 2
+"web" = 3
+"backend" = 3
+"java" = 4
+"kotlin" = -5
+"c#" = 4
+"appium" = -10
+"jmeter" = -10
+"locust" = -10
+"gatling" = -10
+"swift" = -10
+
+# Опыт по hh: вес
+[scoring.experience_weights]
+"нет опыта" = -35
+"не требуется" = -35
+"1–3 года" = -8
+"3–6 лет" = 6
+"более 6 лет" = 6
+
+# Формат работы (ищется в тексте вакансии)
+[scoring.format_weights]
+"удал" = 8
+"гибрид" = 2
+
+[llm]
+# gemini | groq | openrouter | ollama | manual
+# manual — без API: дашборд даёт промпт, ты вставляешь его в любой чат и вставляешь ответ обратно
+provider = "openrouter"
+# Сколько лучших по правилам отдавать нейронке на оценку за один запуск
+score_top_n = 60
+batch_size = 8
+
+[llm.providers.gemini]
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+model = "gemini-2.5-flash"
+
+[llm.providers.groq]
+base_url = "https://api.groq.com/openai/v1"
+model = "llama-3.3-70b-versatile"
+
+[llm.providers.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+# бесплатные модели: https://openrouter.ai/models?q=free (суффикс :free)
+model = "google/gemma-4-31b-it:free"
+
+[llm.providers.ollama]
+base_url = "http://localhost:11434/v1"
+model = "qwen2.5:14b"
+
+[apply]
+# confirm — всё заполняет, «Откликнуться» жмёшь сам; auto — жмёт сам через submit_delay_s; dry — только заполнить
+mode = "confirm"
+submit_delay_s = 5
+# Случайная пауза между откликами, секунд [от, до] — чем реже, тем меньше капчи
+pause_between_s = [8, 20]
+# Быстрый отклик (hh отправляет резюме сразу по «Откликнуться», без формы и без письма) в режиме «автоматически».
+# false — такие вакансии сам не жму, они остаются «готова к отклику» и проходят в режиме «жму сам» с письмом
+quick_in_auto = false
+daily_limit = 100
+# template — письмо из cover_letter.txt; llm — нейронка слегка подгоняет его под вакансию
+letter_mode = "template"
+# Сколько ждать твоего нажатия в режиме confirm, сек
+confirm_timeout_s = 600
+
+[answers]
+# Правила ответов на вопросы работодателя (уходят в нейронку как есть)
+rules = """
+- зарплатные ожидания: от <СУММА> на руки
+- мой город, где я нахожусь: <ГОРОД>
+- мой ник в Telegram: <@ник>
+- <темы, где опыта нет>: «нет, опыта нет»
+- тестовое задание: <готов / не готов / за оплату>
+- достижения на прошлом месте работы: бери из моего резюме
+- в конце ответа точку не ставь, не используй длинные тире, без ссылок вида [cite: 3]
+"""

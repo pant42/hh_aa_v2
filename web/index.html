@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hh AutoApply</title>
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><img class="logo" src="logo.svg" alt="" width="30" height="30"><span class="brand-name"><span class="brand-pre">hh</span> AutoApply</span></div>
+  <div class="status" id="status">—</div>
+  <div class="actions">
+    <button data-act="stop" class="danger">Стоп</button>
+  </div>
+  <!-- Узкая красная строка: что сейчас происходит (сбор, отклики, чаты). Видна, пока идёт работа -->
+  <div class="busy idle" id="busy"><span class="dot"></span><span id="busyText">свободен</span></div>
+</header>
+
+<section class="steps">
+  <div class="step"><b>1</b> <button data-act="open_browser">Браузер / вход</button>
+    <span class="hint">войди в hh в открывшемся окне (один раз)</span></div>
+  <div class="step grow"><b>2</b>
+    <input id="searchUrl" type="url" placeholder="Ссылка поиска hh.ru с фильтрами, например https://hh.ru/search/vacancy?text=QA&amp;area=1">
+    <label title="hh отдаёт по 20 вакансий на страницу">стр. по 20 <input id="pages" type="number" min="1" max="100" value="10"></label>
+    <button id="collectBtn" class="primary">Собрать</button></div>
+  <div class="step"><b>3</b>
+    <button id="exportBtn" title="Файлы pipeline_*.json по 50 вакансий, как в hh-vacinfo">⇩ Скачать для нейронки</button>
+    <button id="copyProcPrompt" title="Текст из промпт-обработка.txt">Скопировать промпт</button></div>
+  <div class="step"><b>4</b>
+    <label class="file" title="Ответ нейронки (можно несколько частей сразу)">⇧ Загрузить ответ<input type="file" id="importFile" accept=".json,.js,.txt" multiple></label></div>
+  <div class="step"><b>5</b> <button id="letterBtn" title="Общее сопроводительное письмо: прикладывается к каждому отклику">✉ Сопроводительное письмо</button>
+    <span class="hint">«⚡ Выбрать простые» → «Откликнуться»; с ❗/✉ — после нейронки во вкладке «Отклики»</span></div>
+</section>
+
+<div class="captcha" id="captcha" hidden>⛔ ПРОЙДИТЕ КАПЧУ В БРАУЗЕРЕ — работа на паузе, после капчи продолжится сама</div>
+
+<div class="confirm" id="confirm" hidden>
+  <span id="confirmText">Всё заполнено. Проверь анкету в окне браузера и нажми там «Откликнуться».</span>
+  <button id="skipConfirm">Пропустить</button>
+</div>
+
+<main>
+  <section class="board">
+    <nav class="tabs" id="tabs">
+      <button data-tab="pick" class="on">Вакансии <b id="c-pick"></b></button>
+      <button data-tab="short">Отклики <b id="c-short"></b></button>
+      <button data-tab="done">✓ Откликнулись <b id="c-done"></b></button>
+      <button data-tab="hidden">Скрыто <b id="c-hidden"></b></button>
+      <button data-tab="chats">💬 Чаты <b id="c-chats"></b></button>
+      <button data-tab="ai">✨ AI Help <b id="c-ai"></b></button>
+    </nav>
+
+    <div class="aibar" id="aibar" hidden>
+      <button id="aiExport" title="Обновить data/agent/vacancies.json — то, что читает агент">⇩ Обновить данные для агента</button>
+      <button id="aiCopy" title="Короткое задание: вставь его своему ИИ-агенту, у которого есть доступ к папке приложения">📋 Задание для агента</button>
+      <label class="file" title="Подборка от агента или нейронки в формате AGENT.md">⇧ Загрузить подборку<input type="file" id="aiImport" accept=".json,.txt"></label>
+      <button id="aiClear" class="danger" title="Убрать все вакансии из подборки AI Help (сами вакансии остаются в списке)">🧹 Очистить подборку</button>
+      <button id="aiExportList" title="Скачать подборку файлом: группы, ссылки, зарплата, почему подходит и риски">⇩ Экспорт списка</button>
+      <span class="hint">Подборку пишет ИИ-агент по резюме: инструкция в <code>v2\AGENT.md</code></span>
+    </div>
+
+    <div class="chatbar" id="chatbar" hidden>
+      <button id="chatsScan" class="primary" title="Прочитать список чатов и разложить по видам. Ничего не открывает">🔍 Проверить чаты</button>
+      <button id="chatsClose" title="Открыть отказы и автоответы, чтобы они стали прочитанными. Приглашения и вопросы не трогает">✓ Закрыть отказы и автоответы</button>
+      <span class="hint">Приглашения, вопросы и непонятное остаются непрочитанными — это для тебя.</span>
+    </div>
+
+    <div class="filters">
+      <input id="q" type="search" placeholder="Поиск: название, компания, навык">
+    </div>
+
+    <div class="selbar" id="selbar">
+      <button id="selectAll">☑ Выбрать все</button>
+      <button id="selectNone">☐ Снять выделение</button>
+      <button id="selectSimple" title="Вакансии без анкеты (❗) и без требований к письму (✉): на них можно откликнуться сразу, без нейронки">⚡ Выбрать простые</button>
+      <label class="chk"><input id="onlyQ" type="checkbox"> только с ❗ анкетой</label>
+      <label class="chk"><input id="onlyMail" type="checkbox"> только с ✉ требованием к письму</label>
+      <span id="selCount" class="hint"></span>
+      <span class="sep"></span>
+      <button id="deleteSel" class="danger" disabled>🗑 Удалить выделенные</button>
+      <button id="clearList" class="danger" title="Удалить из списка всё, что сейчас показано на вкладке (с учётом поиска и фильтров). Отправленные отклики не удаляются">🧹 Очистить список</button>
+      <button id="exportSel" disabled>⇩ Скачать выделенные</button>
+      <button id="skillsBtn" title="Какие ключевые навыки чаще всего требуют в собранных вакансиях">📊 Навыки</button>
+      <button id="letterAfterBtn" hidden title="Приложить письмо к уже отправленным откликам: система вставит письмо, «Отправить» жмёшь ты">✉ Дослать письмо</button>
+      <span id="applyBox" hidden>
+        <select id="applyMode">
+          <option value="confirm">Отклик: жму сам</option>
+          <option value="auto">Отклик: автоматически</option>
+          <option value="dry">Отклик: тест без отправки</option>
+        </select>
+        <button id="applySel" class="primary" disabled>Откликнуться</button>
+      </span>
+    </div>
+
+    <div id="list"></div>
+  </section>
+
+  <aside class="log">
+    <h3>Журнал</h3>
+    <div id="log"></div>
+  </aside>
+</main>
+
+<dialog id="letterDlg">
+  <form method="dialog">
+    <h3>✉ Сопроводительное письмо</h3>
+    <p class="hint">Прикладывается к каждому отклику. Исключение — вакансии со своим письмом: нейронка написала его под требование ✉
+      или ты поправил его вручную во вкладке «Отклики».</p>
+    <textarea id="letterText" rows="16"></textarea>
+    <div class="row">
+      <button type="button" id="letterSave" class="primary">Сохранить</button>
+      <button value="close">Закрыть</button>
+      <span class="hint" id="letterInfo"></span>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="skills">
+  <form method="dialog">
+    <h3 id="skillsTitle">Навыки</h3>
+    <p class="hint" id="skillsHint"></p>
+    <div class="row">
+      <input id="skillsFilter" type="search" placeholder="Найти навык">
+      <label>топ <input id="skillsTop" type="number" min="1" max="500" value="20"></label>
+      <button type="button" id="copySkillsList" class="primary">Копировать списком</button>
+      <button type="button" id="copySkillsComma">Копировать через запятую</button>
+    </div>
+    <div id="skillsTable"></div>
+    <p class="hint">Клик по навыку — показать вакансии с ним в списке.</p>
+    <div class="row"><button value="close">Закрыть</button></div>
+  </form>
+</dialog>
+
+<dialog id="exported">
+  <form method="dialog">
+    <h3>Скачано для нейронки</h3>
+    <div id="exportInfo"></div>
+    <ol class="hint">
+      <li>Файлы скачались в «Загрузки» (копия лежит в <code>v2\exports</code>). Если браузер спросит про несколько файлов, разреши.</li>
+      <li>Открой чат нейронки, прикрепи <b>один</b> файл <code>pipeline_…</code> и резюме, вставь промпт (кнопка ниже).</li>
+      <li>Ответ нейронки (JSON-массив) сохрани в файл <code>.json</code>. Если она пишет «ПРОДОЛЖЕНИЕ СЛЕДУЕТ», пиши «дальше» и сохраняй каждую часть отдельно.</li>
+      <li>Повтори для остальных частей, потом <b>«⇧ Загрузить ответ»</b>, все файлы разом.</li>
+    </ol>
+    <div class="row"><button type="button" id="copyProcPrompt2" class="primary">Скопировать промпт</button><button value="close">Закрыть</button></div>
+  </form>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+# Локальные данные: база, профиль браузера, выгрузки
+data/
+exports/
+__pycache__/
+*.pyc
+
+# Ключи API
+config/secrets.toml
+
+# Личное: письмо и резюме с контактами (в репозитории — шаблоны *.example / example.md)
+config/cover_letter.txt
+config/resumes/*
+!config/resumes/example.md
+config/profile.toml
+config/промпт-обработка.txt
+config/промпт-обработка.v1.txt

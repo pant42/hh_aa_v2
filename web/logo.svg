@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="t">
+  <title id="t">AutoApply</title>
+  <defs>
+    <!-- Фон: светлое небо сверху → фиолетовый → малиновый снизу -->
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#93a6ee"/>
+      <stop offset="0.3" stop-color="#b3c6f3"/>
+      <stop offset="0.56" stop-color="#a65ce2"/>
+      <stop offset="0.8" stop-color="#ad3abf"/>
+      <stop offset="1" stop-color="#ad2c62"/>
+    </linearGradient>
+    <!-- Ореол: яркий у самой сферы, мягко растворяется наружу -->
+    <radialGradient id="halo" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0.6" stop-color="#ffffff" stop-opacity="1"/>
+      <stop offset="0.7" stop-color="#eef1fc" stop-opacity="0.8"/>
+      <stop offset="0.86" stop-color="#c9d2f6" stop-opacity="0.3"/>
+      <stop offset="1" stop-color="#c9d2f6" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Сфера: красное свечение по верхнему краю, внутрь и вниз — тёмный бордо, почти чёрный -->
+    <radialGradient id="ball" cx="0.5" cy="0.02" r="1.05" fx="0.5" fy="0">
+      <stop offset="0" stop-color="#d4413c"/>
+      <stop offset="0.22" stop-color="#a82a29"/>
+      <stop offset="0.48" stop-color="#5a1b19"/>
+      <stop offset="0.75" stop-color="#2e1513"/>
+      <stop offset="1" stop-color="#1d1210"/>
+    </radialGradient>
+    <filter id="soft" x="-25%" y="-25%" width="150%" height="150%"><feGaussianBlur stdDeviation="20"/></filter>
+    <filter id="edge" x="-10%" y="-10%" width="120%" height="120%"><feGaussianBlur stdDeviation="4.5"/></filter>
+    <clipPath id="tile"><rect width="512" height="512" rx="112"/></clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect width="512" height="512" fill="url(#sky)"/>
+    <ellipse cx="256" cy="268" rx="206" ry="198" fill="url(#halo)" filter="url(#soft)"/>
+    <circle cx="256" cy="268" r="132" fill="url(#ball)" filter="url(#edge)"/>
+  </g>
+</svg>
