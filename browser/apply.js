@@ -124,8 +124,48 @@
 
     const done = (status, reason, extra = {}) => ({ status, reason, logs, ...extra });
 
+    // Для разбора, когда письмо не приложилось: HTML блока «Резюме доставлено»/кнопки письма и открытых окон
+    function letterSnapshot() {
+        const parts = [];
+        const anchor = findLetterToggle() || qsa(LETTER_SELECTORS.delivered).find(isVisible) ||
+            qsa('button, a, [role="button"]').find(b => isVisible(b) && /письм/i.test(normText(b.textContent)));
+        let root = anchor;
+        for (let i = 0; root && i < 5 && root.parentElement && root.parentElement !== document.body; i++) root = root.parentElement;
+        if (root) parts.push('<!-- around letter button -->\n' + root.outerHTML);
+        const f = findLetterField();
+        if (f) {
+            let box = f.closest('[role="dialog"], form') || f;
+            for (let i = 0; box === f && i < 6 && box.parentElement; i++) box = box.parentElement;
+            parts.push('<!-- letter field container -->\n' + box.outerHTML);
+        }
+        if (logs.length) parts.push('<!-- logs\n' + logs.join('\n') + '\n-->');
+        qsa('[role="dialog"], [data-qa*="modal"], [data-qa*="popup"], [data-qa*="notification"], [role="alert"], [role="status"]').filter(isVisible)
+            .forEach(d => parts.push('<!-- dialog -->\n' + d.outerHTML));
+        // всплывашки/тосты живут вне <main> прямо в <body>
+        const main = qs('main');
+        [...document.body.children].filter(el => !(main && el.contains(main)) && !/^(SCRIPT|STYLE|NOSCRIPT|LINK)$/.test(el.tagName))
+            .forEach(el => { const h = el.outerHTML; if (/[а-яё]/i.test(el.textContent || '')) parts.push('<!-- body child -->\n' + h); });
+        // всё, где упомянуто письмо или доставка
+        qsa('button, a, [role="button"], div, span').filter(el => !el.children.length && /письм|доставлен|откликнулись/i.test(el.textContent || ''))
+            .slice(0, 10).forEach(el => { let r = el; for (let i = 0; i < 4 && r.parentElement; i++) r = r.parentElement; parts.push('<!-- text hit -->\n' + r.outerHTML); });
+        if (!parts.length) parts.push('<!-- main -->\n' + (qs('main') || document.body).outerHTML);
+        return location.href + '\n' + parts.join('\n\n').replace(/<script[\s\S]*?<\/script>/gi, '')
+            .replace(/<svg[\s\S]*?<\/svg>/gi, '').replace(/ class="[^"]*"/g, '').slice(0, 120000);
+    }
+
+    // Отклик уже есть на странице — пробуем приложить письмо вдогонку (кроме режима «тест»)
+    async function letterAfter(p) {
+        if (p.mode === 'dry') return { att: false, extra: {} };
+        const early = letterSnapshot();  // сразу, пока всплывашка «Резюме доставлено» не исчезла
+        await waitFor(() => findLetterToggle() || findLetterField(), 3000, 300);
+        const att = await attachLetterAfterResponse(document, log);
+        return { att, extra: { letter: att ? 'attached' : 'none',
+            snapshot: att ? '' : '<!-- ===== EARLY ===== -->\n' + early + '\n\n<!-- ===== AFTER ===== -->\n' + letterSnapshot() } };
+    }
+
     window.HHApply = {
         pageState,
+        letterSnapshot,
         // Форма уже заполнена (режим «жму сам»), а режим переключили на «автоматически» — нажимаем сами
         async submitNow() {
             if (pageState() === 'responded' || isDelivered()) return done('sent', 'Отправлено');
@@ -181,10 +221,18 @@
             let state = await waitFor(pageState, 15000, 300);
             if (state === 'captcha') return done('captcha', 'Капча');
             if (state === 'responded' || state === 'delivered') {
-                const att = p.mode === 'auto' ? await attachLetterAfterResponse(document, log) : false;
-                return done('responded_before', 'Уже откликались' + (att ? ', письмо приложено вдогонку' : ''));
+                // Python решит, старый это отклик или hh отправил резюме сразу при открытии страницы отклика
+                const { att, extra } = await letterAfter(p);
+                return done('responded_before', 'Отклик есть' + (att ? ', письмо приложено' : ', письмо не приложилось'), extra);
             }
             if (state === 'vacancy') {
+                // hh может отправить резюме сразу при открытии страницы отклика (быстрый отклик без нажатия),
+                // а плашка «Резюме доставлено» дорисовывается позже. Ждём её, прежде чем считать отклик неотправленным.
+                const late = await waitFor(() => { const s = pageState(); return s === 'responded' || s === 'delivered' ? s : null; }, 6000, 300);
+                if (late) {
+                    const { att, extra } = await letterAfter(p);
+                    return done('sent', 'Быстрый отклик: hh отправил резюме сразу' + (att ? ', письмо приложено' : ', ⚠ письмо не приложилось'), extra);
+                }
                 // Кнопка «Откликнуться» на странице вакансии может отправить отклик СРАЗУ, без формы и без письма
                 // (быстрый отклик). Поэтому сами её жмём только в автоматическом режиме и только если разрешено.
                 if (p.mode !== 'auto') {

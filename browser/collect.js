@@ -21,6 +21,12 @@
     const text = el => (el ? normText(el.textContent) : '');
 
     async function load(url) {
+        // fetch на другой поддомен (spb.hh.ru → hh.ru) режется CORS — «Failed to fetch»; шлём на хост вкладки
+        const u = new URL(url, location.href);
+        const base = h => h.split('.').slice(-2).join('.');
+        if (u.hostname !== location.hostname && base(u.hostname) === base(location.hostname)) {
+            url = location.origin + u.pathname + u.search;
+        }
         const res = await fetch(url, { credentials: 'include' });
         if (/\/captcha/i.test(res.url)) return { captcha: true };
         if (!res.ok) return { error: 'HTTP ' + res.status };

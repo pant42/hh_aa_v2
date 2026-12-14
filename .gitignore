@@ -12,5 +12,6 @@ config/cover_letter.txt
 config/resumes/*
 !config/resumes/example.md
 config/profile.toml
+config/промпт-подборка.txt
 config/промпт-обработка.txt
 config/промпт-обработка.v1.txt

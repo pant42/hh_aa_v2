@@ -202,17 +202,19 @@ window.HHCommon = (function () {
         // Кнопки «Приложить письмо»: в форме отклика, в окне-предупреждении и в блоке
         // «Резюме доставлено» после быстрого отклика (там отклик уже ушёл, письмо прикладывается вдогонку)
         toggle: '[data-qa="vacancy-response-letter-toggle"], [data-qa="vacancy-response-letter-toggle-text"], ' +
-            '[data-qa="add-cover-letter"], [data-qa="responded-success-attach-cover-letter"]',
+            '[data-qa="add-cover-letter"], [data-qa="responded-success-attach-cover-letter"], ' +
+            '[data-qa="responded-success-attach-cover-letter-text"]',
         // Блок «Резюме доставлено»: отклик уже отправлен без письма
-        delivered: '[data-qa="responded-success-attach-cover-letter"]',
+        delivered: '[data-qa="responded-success-attach-cover-letter"], [data-qa="responded-success-attach-cover-letter-text"]',
         // Поле письма: в модалке/форме отклика и во встроенной форме после «Приложить письмо»
         input: '[data-qa="vacancy-response-popup-form-letter-input"], form[id^="cover-letter-"] textarea[name="text"], ' +
             '[data-qa="textarea-native-wrapper"] textarea',
         // Кнопка отправки именно письма (не отклика)
         submit: '[data-qa="vacancy-response-letter-submit"]',
     };
-    const LETTER_TOGGLE_TEXT_RE = /(приложить|добавить|написать) (сопроводительное )?письмо/i;
-    const LETTER_SUBMIT_TEXT_RE = /^(отправить|сохранить|прикрепить|приложить)$/i;
+    // «Приложить письмо», «Приложить сопроводительное», «Добавить сопроводительное письмо»...
+    const LETTER_TOGGLE_TEXT_RE = /(приложить|добавить|написать) (сопроводительное|письмо)/i;
+    const LETTER_SUBMIT_TEXT_RE = /^(отправить|сохранить|прикрепить|приложить|готово)( письмо| сопроводительное( письмо)?)?$/i;
 
     // Кнопка «Приложить письмо» в пределах scope: по data-qa, иначе по тексту
     function findLetterToggle(scope = document) {
@@ -236,12 +238,17 @@ window.HHCommon = (function () {
     function findLetterSubmit(field) {
         const byQa = qsa(LETTER_SELECTORS.submit).find(isVisible);
         if (byQa) return byQa;
+        const ok = b => isVisible(b) && LETTER_SUBMIT_TEXT_RE.test(normText(b.textContent)) &&
+            !b.matches(LETTER_SELECTORS.toggle) && !b.closest(LETTER_SELECTORS.toggle);
         let el = field && field.parentElement;
-        for (let i = 0; el && i < 8; i++, el = el.parentElement) {
-            const btn = qsa('button', el).find(b => isVisible(b) && LETTER_SUBMIT_TEXT_RE.test(normText(b.textContent)));
+        for (let i = 0; el && i < 12; i++, el = el.parentElement) {
+            const btn = qsa('button, [role="button"], input[type="submit"]', el).find(ok);
             if (btn) return btn;
         }
-        return null;
+        // кнопка может жить в футере окна, вне ветки с полем
+        const box = field && field.closest('[role="dialog"], form, [data-qa*="modal"], [data-qa*="popup"]');
+        return (box && qsa('button, [role="button"]', box).find(ok)) ||
+            qsa('[data-qa*="letter-submit"], [data-qa*="cover-letter-submit"]').find(isVisible) || null;
     }
 
     /**
@@ -265,9 +272,11 @@ window.HHCommon = (function () {
         field.focus();
         setNativeValue(field, PROFILE.coverLetter);
         await wait(400);
-        const button = findLetterSubmit(field);
-        if (!button || button.disabled) {
-            log('Кнопка отправки письма не найдена или неактивна', 'warn');
+        // кнопка может появиться/включиться не сразу после ввода текста
+        const button = await waitFor(() => { const b = findLetterSubmit(field); return b && !b.disabled && b.getAttribute('aria-disabled') !== 'true' ? b : null; }, 3000, 250);
+        if (!button) {
+            const b = findLetterSubmit(field);
+            log(b ? `Кнопка письма неактивна: «${normText(b.textContent)}»` : 'Кнопка отправки письма не найдена', 'warn');
             return false;
         }
         button.click();

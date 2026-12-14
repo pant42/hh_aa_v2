@@ -9,7 +9,7 @@ import json
 import time
 
 from . import db
-from .config import DATA_DIR, ROOT, load_profile, load_resumes
+from .config import CONFIG_DIR, DATA_DIR, ROOT, load_profile, load_resumes, local_or_example
 
 AGENT_DIR = DATA_DIR / "agent"
 VACANCIES_FILE = AGENT_DIR / "vacancies.json"
@@ -77,6 +77,8 @@ def save_picks(data: dict) -> dict:
             vid = str(it.get("id", "")).strip()
             if vid in known:
                 item = {"id": vid, "why": str(it.get("why", "")).strip(), "risks": str(it.get("risks", "")).strip()}
+                if isinstance(it.get("score"), (int, float)):
+                    item["score"] = it["score"]
                 if it.get("struck"):
                     item["struck"] = True
                 items.append(item)
@@ -128,3 +130,114 @@ def picks_with_vacancies() -> dict:
 
 
 AGENT_MD_HINT = ROOT / "AGENT.md"
+
+
+# ============================================================
+#  Подборка через любой чат (DeepSeek, ChatGPT…): свой промпт, свои файлы, загрузка частями
+# ============================================================
+PICK_PROMPT_FILE = CONFIG_DIR / "промпт-подборка.txt"
+# Сколько вакансий в одном файле podborka_*.json: [export] pick_chunk в profile.toml, 0 — всё одним файлом.
+# По умолчанию один файл: несколько вложений DeepSeek не видит. Если он обрежет большой файл — поставь 30.
+PICK_CHUNK_DEFAULT = 0
+PICK_DESC_MAX = 700      # описание короче, чем для откликов: для подборки хватает
+PICK_REQ_MAX = 10        # пунктов требований (они во многом повторяют описание)
+
+
+def candidate_block() -> str:
+    """Пожелания и резюме текстом — вставляются прямо в промпт: вложенный файл резюме чаты нередко не читают."""
+    parts = []
+    if (CONFIG_DIR / "profile.toml").exists():
+        me = load_profile().get("me", {})
+        wishes = [f"зарплата от {me['salary_min_net']} ₽ на руки" if me.get("salary_min_net") else "",
+                  f"город: {me['city']}" if me.get("city") else "",
+                  f"опыт: {me['experience_years']} г." if me.get("experience_years") else "",
+                  "формат: удалённо или гибрид"]
+        parts.append("МОИ ПОЖЕЛАНИЯ: " + "; ".join(w for w in wishes if w))
+    resumes = real_resumes()
+    if resumes:
+        for name, text in resumes.items():
+            parts.append(f"=== МОЁ РЕЗЮМЕ ({name}) ===\n{text.strip()}")
+    else:
+        # Резюме не хранится в приложении — кандидат прикладывает его сам в чате (файлом или текстом)
+        parts.append("=== МОЁ РЕЗЮМЕ ===\nПриложено к этому сообщению отдельно (файлом или текстом ниже). "
+                     "Прочитай его ПЕРВЫМ. Если резюме не видно — напиши это первой строкой и остановись.")
+    return "\n\n".join(parts)
+
+
+def real_resumes() -> dict[str, str]:
+    """Резюме кандидата без шаблона-примера из репозитория."""
+    return {k: v for k, v in load_resumes().items() if k != "example"}
+
+
+def pick_prompt() -> str:
+    text = local_or_example(PICK_PROMPT_FILE.name).read_text(encoding="utf-8").rstrip()
+    return text + "\n\n" + candidate_block() + "\n"
+
+
+def build_pick_export(statuses=("new", "shortlist", "ready", "needs_answers")) -> list[dict]:
+    """exports/podborka_<дата>[_partNofM].json — вакансии для подборки AI Help.
+    Возвращает [{"name": файл, "count": вакансий в нём}]."""
+    from .exchange import EXPORT_DIR
+    rows = db.list_vacancies(list(statuses))
+    if not rows:
+        raise ValueError("Нечего выгружать: в списке нет вакансий")
+    cards = []
+    for v in rows:
+        c = vacancy_card(v, desc_max=PICK_DESC_MAX)
+        c.pop("status", None)
+        c.pop("url", None)
+        c["requirements"] = [r[:160] for r in c["requirements"][:PICK_REQ_MAX]]
+        cards.append({k: val for k, val in c.items() if val not in (None, [], "")})
+    EXPORT_DIR.mkdir(exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d_%H%M")
+    size = int(load_profile().get("export", {}).get("pick_chunk", PICK_CHUNK_DEFAULT) or 0) or len(cards)
+    parts = [cards[i:i + size] for i in range(0, len(cards), size)]
+    names = []
+    for n, part in enumerate(parts, 1):
+        name = f"podborka_{stamp}" + (f"_part{n}of{len(parts)}" if len(parts) > 1 else "") + ".json"
+        (EXPORT_DIR / name).write_text("[\n" + ",\n".join(json.dumps(c, ensure_ascii=False) for c in part) + "\n]",
+                                       encoding="utf-8")
+        names.append({"name": name, "count": len(part)})
+    db.log(f"AI Help: выгружено {len(cards)} вакансий для подборки → {len(names)} файл(ов): "
+           + ", ".join(f"{f['name']} ({f['count']})" for f in names)
+           + ". Проверь, что нейронка оценила столько же — при больших файлах бывают потери", "success")
+    return names
+
+
+def merge_picks(docs: list[dict]) -> dict:
+    """Сводит ответы по частям в одну подборку 5 / 10 / 20 по score. Дубли id — берётся лучшая оценка.
+    Лишние top уходят в medium, лишние medium — в stretch; вверх вакансия не поднимается."""
+    rank = {g: i for i, g in enumerate(GROUPS)}
+    best: dict[str, tuple] = {}
+    order = 0
+    for doc in docs:
+        for g in GROUPS:
+            for it in doc.get(g) or []:
+                vid = str(it.get("id", "")).strip()
+                if not vid:
+                    continue
+                try:
+                    score = float(it.get("score"))
+                except (TypeError, ValueError):
+                    score = None
+                key = (rank[g], -(score if score is not None else 0), order)
+                order += 1
+                if vid not in best or key < best[vid][0]:
+                    best[vid] = (key, it)
+    # Группа заполняется своими кандидатами по score; лишние переливаются только ВНИЗ (top → medium → stretch)
+    out, carry = {}, []
+    for g, n in GROUPS.items():
+        pool = sorted(carry + [v for v in best.values() if v[0][0] == rank[g]], key=lambda x: (x[0][1], x[0][2]))
+        out[g] = [it for _, it in pool[:n]]
+        carry = pool[n:]
+    summaries = [str(d.get("summary", "")).strip() for d in docs if str(d.get("summary", "")).strip()]
+    out["summary"] = "\n".join(dict.fromkeys(summaries))
+    out["by"] = next((str(d["by"]) for d in docs if d.get("by")), "нейронка")
+    out["generated_at"] = time.strftime("%Y-%m-%d %H:%M")
+    out["_overflow"] = len(carry)
+
+    def total(key):  # сколько вакансий нейронка увидела / оценила, по всем частям; None — модель не указала
+        nums = [d.get(key) for d in docs if isinstance(d.get(key), (int, float))]
+        return int(sum(nums)) if nums else None
+    out["_received"], out["_evaluated"] = total("received"), total("evaluated")
+    return out

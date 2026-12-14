@@ -27,6 +27,8 @@ collect_questions = true
 chunk = 50
 # Обрезка описания в выгрузке, символов (как в hh-vacinfo)
 description_max = 2500
+# Выгрузка для подборки AI Help (podborka_*.json): вакансий в файле. 0 — всё одним файлом
+pick_chunk = 0
 
 [me]
 salary_min_net = 150000      # ₽ на руки
@@ -132,7 +134,7 @@ model = "qwen2.5:14b"
 
 [apply]
 # confirm — всё заполняет, «Откликнуться» жмёшь сам; auto — жмёт сам через submit_delay_s; dry — только заполнить
-mode = "confirm"
+mode = "auto"
 submit_delay_s = 5
 # Случайная пауза между откликами, секунд [от, до] — чем реже, тем меньше капчи
 pause_between_s = [8, 20]

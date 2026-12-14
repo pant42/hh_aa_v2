@@ -27,7 +27,7 @@
     <button id="collectBtn" class="primary">Собрать</button></div>
   <div class="step"><b>3</b>
     <button id="exportBtn" title="Файлы pipeline_*.json по 50 вакансий, как в hh-vacinfo">⇩ Скачать для нейронки</button>
-    <button id="copyProcPrompt" title="Текст из промпт-обработка.txt">Скопировать промпт</button></div>
+    <button id="copyProcPrompt" title="Промпт откликов: промпт-обработка.txt + письмо + резюме. Для подборки AI Help — свой промпт во вкладке ✨ AI Help">Промпт откликов</button></div>
   <div class="step"><b>4</b>
     <label class="file" title="Ответ нейронки (можно несколько частей сразу)">⇧ Загрузить ответ<input type="file" id="importFile" accept=".json,.js,.txt" multiple></label></div>
   <div class="step"><b>5</b> <button id="letterBtn" title="Общее сопроводительное письмо: прикладывается к каждому отклику">✉ Сопроводительное письмо</button>
@@ -53,9 +53,13 @@
     </nav>
 
     <div class="aibar" id="aibar" hidden>
+      <select id="aiApplyMode" title="Как откликаться по кнопкам «Откликнуться» в группах подборки. Меняется и на ходу">
+        <option value="auto">Отклик: автоматически</option>
+        <option value="confirm">Отклик: жму сам</option>
+        <option value="dry">Отклик: тест без отправки</option>
+      </select>
       <button id="aiExport" title="Обновить data/agent/vacancies.json — то, что читает агент">⇩ Обновить данные для агента</button>
       <button id="aiCopy" title="Короткое задание: вставь его своему ИИ-агенту, у которого есть доступ к папке приложения">📋 Задание для агента</button>
-      <label class="file" title="Подборка от агента или нейронки в формате AGENT.md">⇧ Загрузить подборку<input type="file" id="aiImport" accept=".json,.txt"></label>
       <button id="aiClear" class="danger" title="Убрать все вакансии из подборки AI Help (сами вакансии остаются в списке)">🧹 Очистить подборку</button>
       <button id="aiExportList" title="Скачать подборку файлом: группы, ссылки, зарплата, почему подходит и риски">⇩ Экспорт списка</button>
       <span class="hint">Подборку пишет ИИ-агент по резюме: инструкция в <code>v2\AGENT.md</code></span>
@@ -86,8 +90,8 @@
       <button id="letterAfterBtn" hidden title="Приложить письмо к уже отправленным откликам: система вставит письмо, «Отправить» жмёшь ты">✉ Дослать письмо</button>
       <span id="applyBox" hidden>
         <select id="applyMode">
-          <option value="confirm">Отклик: жму сам</option>
           <option value="auto">Отклик: автоматически</option>
+          <option value="confirm">Отклик: жму сам</option>
           <option value="dry">Отклик: тест без отправки</option>
         </select>
         <button id="applySel" class="primary" disabled>Откликнуться</button>

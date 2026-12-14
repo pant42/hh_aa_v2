@@ -143,7 +143,7 @@ table.bank td, table.bank th { border-bottom: 1px solid var(--line); padding: 6p
 
 .selbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 10px; position: sticky; top: 0; z-index: 4; }
 .selbar .sep { flex: 1; }
-.selbar select { padding: 6px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel-2); }
+.selbar select, .aibar select { padding: 6px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel-2); }
 button:disabled { opacity: .45; cursor: not-allowed; }
 
 #skills { width: min(720px, 95vw); }
@@ -234,3 +234,6 @@ button.badge.ai-mail-toggle:hover { filter: brightness(1.12); }
 .vac.struck .vac-title, .vac.struck .vac-sub, .vac.struck .ai-why, .vac.struck .ai-risk { text-decoration: line-through; text-decoration-thickness: 1px; }
 .vac.struck .ai-strike { color: var(--accent); border-color: var(--accent); opacity: 1; }
 .ai-struck-note { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+/* предупреждение о возможной потере вакансий при обмене с нейронкой */
+.warn { color: #f0b429; }

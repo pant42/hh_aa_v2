@@ -51,7 +51,8 @@ def full_prompt() -> str:
     text = local_or_example(PROMPT_FILE.name).read_text(encoding="utf-8").rstrip()
     if "ШАБЛОН СОПРОВОДИТЕЛЬНОГО ПИСЬМА" not in text:  # свой промпт без этого раздела — дописываем заголовок сами
         text += "\n\nМОЙ ШАБЛОН СОПРОВОДИТЕЛЬНОГО ПИСЬМА:"
-    return text + "\n" + load_letter() + "\n"
+    from .agent import candidate_block  # резюме текстом: вложенный файл резюме чаты нередко не читают
+    return text + "\n" + load_letter() + "\n\n" + "=" * 66 + "\n" + candidate_block() + "\n"
 
 
 # Перед кавычками должно стоять «слово / фраза / со слов / напишите…» — иначе это название компании и т.п., а не код
@@ -87,8 +88,9 @@ def letter_problems(hint: str, letter: str) -> list[str]:
     return [t for t in _required_tokens(hint or "") if norm(t) not in norm(letter)]
 
 
-def build_export(ids: list[str]) -> list[str]:
-    """Пишет pipeline_<дата>[_partNofM].json в exports/ по [export] chunk (50) вакансий. Возвращает имена файлов."""
+def build_export(ids: list[str]) -> list[dict]:
+    """Пишет pipeline_<дата>[_partNofM].json в exports/ по [export] chunk (50) вакансий.
+    Возвращает [{"name": файл, "count": вакансий в нём}] — по count сверяется, сколько нейронка обработала."""
     profile = load_profile()
     exp = profile.get("export", {})
     rows = [r for r in (db.get_vacancy(i) for i in ids) if r and r["status"] not in ("applied", "responded_before")]
@@ -103,9 +105,11 @@ def build_export(ids: list[str]) -> list[str]:
     for n, part in enumerate(parts, 1):
         name = f"pipeline_{stamp}" + (f"_part{n}of{len(parts)}" if len(parts) > 1 else "") + ".json"
         (EXPORT_DIR / name).write_text(json.dumps(part, ensure_ascii=False, indent=2), encoding="utf-8")
-        names.append(name)
+        names.append({"name": name, "count": len(part)})
     with_q = sum(1 for it in items if it["answers"])
-    db.log(f"Выгружено {len(items)} вакансий ({with_q} с вопросами) → {len(names)} файл(ов) по {size}: {', '.join(names)}", "success")
+    db.log(f"Выгружено {len(items)} вакансий ({with_q} с вопросами) → {len(names)} файл(ов): "
+           + ", ".join(f"{f['name']} ({f['count']})" for f in names)
+           + ". Проверь, что нейронка обработала столько же — при больших файлах бывают потери", "success")
     return names
 
 

@@ -154,6 +154,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(db.chats_list())
         if path == "/api/prompt":
             return self._json({"prompt": exchange.full_prompt()})
+        if path == "/api/agent/prompt":
+            return self._json({"prompt": agent.pick_prompt(), "resumes": len(agent.real_resumes())})
         if path.startswith("/exports/"):
             from urllib.parse import unquote
             file = exchange.EXPORT_DIR / Path(unquote(path)).name
@@ -210,6 +212,27 @@ class Handler(BaseHTTPRequestHandler):
                 if ok:
                     db.log(f"AI Help: {'вычеркнута' if struck else 'возвращена'} — {v.get('title', b.get('id'))}")
                 return self._json({"ok": ok, "struck": struck})
+            if path == "/api/agent/export":
+                return self._json({"files": agent.build_pick_export()})
+            if path == "/api/agent/picks/import":
+                # Ответы нейронки по частям (один или несколько файлов) → одна подборка 5 / 10 / 20
+                docs = []
+                for t in b.get("texts") or []:
+                    d = llm.extract_json(t)
+                    if isinstance(d, dict) and any(d.get(g) for g in agent.GROUPS):
+                        docs.append(d)
+                if not docs:
+                    return self._json({"error": "В файлах нет подборки: нужен JSON с группами top / medium / stretch"}, 400)
+                merged = agent.merge_picks(docs)
+                overflow = merged.pop("_overflow")
+                received, evaluated = merged.pop("_received"), merged.pop("_evaluated")
+                res = agent.save_picks(merged)
+                db.log(f"AI Help: подборка из {len(docs)} ответ(ов) нейронки — {res['saved']}"
+                       + (f"; нейронка увидела {received}, оценила {evaluated}" if received is not None else "")
+                       + (f", не вошло по score: {overflow}" if overflow else "")
+                       + (f", отброшено неизвестных id: {len(res['dropped_ids'])}" if res["dropped_ids"] else ""), "success")
+                return self._json({**res, "parts": len(docs), "overflow": overflow,
+                                   "received": received, "evaluated": evaluated})
             if path == "/api/agent/picks":
                 res = agent.save_picks(b)
                 db.log(f"AI Help: сохранена подборка {res['saved']}"

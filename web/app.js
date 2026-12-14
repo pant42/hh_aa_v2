@@ -49,7 +49,7 @@ async function poll() {
     $('#captcha').hidden = !s.captcha;
     document.title = s.captcha ? '⛔ КАПЧА — hh AutoApply' : 'hh AutoApply';
     // Режим из profile.toml — только если ты его ещё не выбирал (выбранный запоминается в этом браузере)
-    if (!$('#applyMode').dataset.touched && !savedMode() && s.apply_mode) $('#applyMode').value = s.apply_mode;
+    if (!$('#applyMode').dataset.touched && !savedMode() && s.apply_mode) showMode(s.apply_mode);
     if (s.log.length) {
       // Новое — сверху. Если ты прокрутил журнал вниз и читаешь старое, видимое место не сдвигается
       const box = $('#log');
@@ -84,7 +84,9 @@ function visibleRows() {
   return rows.filter(r => (TABS[tab] || []).includes(r.status))
     .filter(r => !onlyQ || r.q_count || r.has_tests)
     .filter(r => !onlyMail || r.letter_hint)
-    .filter(r => !q || [r.title, r.company, ...(r.skills || [])].join(' ').toLowerCase().includes(q));
+    .filter(r => !q || [r.title, r.company, ...(r.skills || [])].join(' ').toLowerCase().includes(q))
+    // «Отклики»: по оценке нейронки/агента (ранжирование под резюме), затем по итоговому баллу
+    .sort((a, b) => tab === 'short' ? ((b.llm_score ?? -1) - (a.llm_score ?? -1)) || ((b.final_score ?? 0) - (a.final_score ?? 0)) : 0);
 }
 
 function render() {
@@ -344,13 +346,18 @@ document.addEventListener('click', async e => {
 
 $('#skipConfirm').onclick = () => api('/api/action', { action: 'skip_confirm' });
 // Режим отклика: запоминается и сразу применяется — в том числе к уже идущим откликам
+// Два одинаковых переключателя: в «Вакансиях»/«Откликах» и во вкладке AI Help — всегда показывают одно и то же
 function savedMode() { try { return localStorage.getItem('applyMode'); } catch (e) { return null; } }
-if (savedMode()) $('#applyMode').value = savedMode();
-$('#applyMode').onchange = e => {
-  e.target.dataset.touched = '1';
+function showMode(v) { $('#applyMode').value = $('#aiApplyMode').value = v; }
+if (savedMode()) showMode(savedMode());
+const onModeChange = e => {
+  $('#applyMode').dataset.touched = '1';
+  showMode(e.target.value);
   try { localStorage.setItem('applyMode', e.target.value); } catch (err) {}
   api('/api/action', { action: 'set_mode', mode: e.target.value });
 };
+$('#applyMode').onchange = onModeChange;
+$('#aiApplyMode').onchange = onModeChange;
 $('#q').oninput = render;
 $('#onlyQ').onchange = render;
 $('#onlyMail').onchange = render;
@@ -368,19 +375,26 @@ $('#collectBtn').onclick = () => {
 };
 
 // ---------------- шаг 3: скачать (pipeline_*.json по 50, как в hh-vacinfo) ----------------
-async function doExport(ids) {
-  if (!ids.length) return alert('Нечего скачивать: в списке пусто');
-  const { files } = await api('/api/export', { ids });
+async function downloadExports(files) {
   for (const f of files) {
     const a = document.createElement('a');
-    a.href = '/exports/' + encodeURIComponent(f);
-    a.download = f;
+    a.href = '/exports/' + encodeURIComponent(f.name);
+    a.download = f.name;
     document.body.appendChild(a); a.click(); a.remove();
     await new Promise(r => setTimeout(r, 700)); // браузер не любит пачку скачиваний одновременно
   }
+}
+async function doExport(ids) {
+  if (!ids.length) return alert('Нечего скачивать: в списке пусто');
+  const { files } = await api('/api/export', { ids });
+  await downloadExports(files);
+  const total = files.reduce((s, f) => s + f.count, 0);
+  store.set('procExpected', total);
   const withQ = ids.filter(id => { const r = rows.find(x => x.id === id); return r && (r.q_count || r.has_tests); }).length;
-  $('#exportInfo').innerHTML = `<p>Вакансий: <b>${ids.length}</b>, из них с ❗ анкетой: <b>${withQ}</b>. Файлов: <b>${files.length}</b> (по 50).</p>` +
-    files.map(f => `<div><a href="/exports/${encodeURIComponent(f)}" download>${esc(f)}</a></div>`).join('');
+  $('#exportInfo').innerHTML = `<p>В выгрузке вакансий: <b>${total}</b>, из них с ❗ анкетой: <b>${withQ}</b>. Файлов: <b>${files.length}</b>.</p>` +
+    files.map(f => `<div><a href="/exports/${encodeURIComponent(f.name)}" download>${esc(f.name)}</a> — <b>${f.count}</b> вакансий</div>`).join('') +
+    `<p class="warn">⚠ Проверь сводку нейронки: «Во входе» должно быть столько же вакансий, сколько в файле. ` +
+    `Меньше — файл обрезан, часть вакансий потеряна: отправь её заново отдельным чатом.</p>`;
   $('#exported').showModal();
 }
 // Кнопка шага 3: выделенные, а если ничего не выделено — все вакансии в текущем списке
@@ -399,9 +413,15 @@ $('#importFile').onchange = async e => {
     if (r.result) { results = true; for (const k in sum) sum[k] += r.result[k] || 0; } else imported += r.imported;
   }
   e.target.value = '';
+  const expected = +store.get('procExpected') || 0;
+  const lost = results && expected && sum.vacancies < expected
+    ? `⚠ В выгрузке было ${expected}, в ответе ${sum.vacancies}: ${expected - sum.vacancies} не обработано (обрезанный файл или не все части). ` +
+      'Необработанные остались во «Вакансиях» — выгрузи их заново.'
+    : '';
   alert(results
     ? [`Ответ нейронки загружен.`,
-       `Вакансий: ${sum.vacancies} (apply ${sum.apply}, maybe ${sum.maybe}, skip ${sum.skip})`,
+       `Вакансий: ${sum.vacancies}${expected ? ` из ${expected} выгруженных` : ''} (apply ${sum.apply}, maybe ${sum.maybe}, skip ${sum.skip})`,
+       lost,
        `Ответов на вопросы: ${sum.answers}`,
        `Готовы к отклику: ${sum.ready}, нужны ответы: ${sum.needs_answers}`,
        sum.unknown_ids ? `Отброшено чужих/выдуманных id: ${sum.unknown_ids}` : '',
@@ -521,8 +541,8 @@ function renderAI() {
   const p = aiPicks;
   if (!p || p.error || !AI_GROUPS.some(([g]) => (p[g] || []).length)) {
     $('#list').innerHTML = `<div class="empty">${p && p.error ? esc(p.error) + '<br><br>' : ''}Подборки пока нет.<br><br>
-      Как получить: нажми «📋 Задание для агента» и вставь его ИИ-агенту, у которого есть доступ к папке приложения
-      (например, Claude Code) — он прочитает резюме и вакансии и запишет подборку. Или загрузи готовый JSON кнопкой «⇧ Загрузить подборку».</div>`;
+      Как получить: «📋 Задание для агента» — вставь его локальному ИИ-агенту с доступом к папке приложения
+      (например, Claude Code): он прочитает резюме и вакансии и запишет подборку сам.</div>`;
     return;
   }
   let html = p.summary ? `<div class="ai-summary"><b>Вывод агента</b>${p.by ? ` <span class="hint">· ${esc(p.by)} · ${esc(p.generated_at || '')}</span>` : ''}<p>${esc(p.summary)}</p></div>` : '';
@@ -612,17 +632,6 @@ $('#aiCopy').onclick = () => copyText(
   'Открой папку C:\\hh-autoapply\\v2, прочитай AGENT.md и выполни задание: оцени вакансии из data/agent/vacancies.json ' +
   'по моему резюме (config/resumes) и запиши подборку top 5 / medium 10 / stretch 20 в data/agent/picks.json.',
   'задание для агента');
-$('#aiImport').onchange = async e => {
-  const f = e.target.files[0]; e.target.value = '';
-  if (!f) return;
-  let data;
-  try { data = JSON.parse((await f.text()).replace(/^[^{]*/, '').replace(/[^}]*$/, '')); }
-  catch (err) { return alert('В файле нет корректного JSON подборки'); }
-  const r = await api('/api/agent/picks', data);
-  alert(`Подборка загружена: ${Object.entries(r.saved).map(([k, v]) => `${k} ${v}`).join(', ')}` +
-    (r.dropped_ids.length ? `\nОтброшено неизвестных id: ${r.dropped_ids.length}` : ''));
-  loadAI();
-};
 loadAI();
 
 // ---------------- 📊 навыки: что чаще требуют в собранных вакансиях ----------------

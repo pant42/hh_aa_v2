@@ -11,7 +11,7 @@ from playwright.sync_api import Error as PWError
 from . import chats as chat_rules
 from . import db, exchange, letter_req, llm, scoring
 from .browser import Browser
-from .config import load_letter, load_profile, load_resumes, own_letter, save_resume
+from .config import DATA_DIR, load_letter, load_profile, load_resumes, own_letter, save_resume
 
 
 MODE_RU = {"confirm": "жму сам", "auto": "автоматически", "dry": "тест без отправки"}
@@ -489,7 +489,7 @@ class Worker:
     def job_apply(self, ids, mode=None):
         profile = load_profile()
         ap = profile["apply"]
-        self.apply_mode = mode or ap.get("mode", "confirm")
+        self.apply_mode = mode or ap.get("mode", "auto")
         db.log(f"Отклики: {len(ids)} шт., режим «{MODE_RU.get(self.apply_mode, self.apply_mode)}» "
                "(режим можно менять на ходу)", "step")
         self.browser.ensure_hh()
@@ -577,6 +577,12 @@ class Worker:
         if clicked and result.get("status") == "responded_before" and mode != "dry":
             # «Резюме доставлено» увидели уже после перезагрузки — это НАШ быстрый отклик, а не старый
             result = {**result, "status": "sent", "reason": "Быстрый отклик (резюме доставлено)"}
+        elif result.get("status") == "responded_before" and mode != "dry" and v.get("status") not in ("responded_before", "applied"):
+            # При сборе отклика не было, а теперь есть: hh отправил резюме сразу при открытии страницы отклика
+            result = {**result, "status": "sent",
+                      "reason": "Быстрый отклик: hh отправил резюме сразу" + result.get("reason", "").replace("Отклик есть", "")}
+        if result.get("snapshot"):
+            self._save_snapshot(v, result["snapshot"])
         for line in result.get("logs", [])[-6:]:
             print("   ", line)
         timeout = ap.get("confirm_timeout_s", 600)
@@ -636,6 +642,14 @@ class Worker:
             return {"status": "navigating"}
         return {"status": "sent", "reason": f"Быстрый отклик (нажал ты) · {self._letter_step(v, letter, timeout)}"}
 
+    @staticmethod
+    def _save_snapshot(v, html):
+        """HTML страницы, где письмо не приложилось — чтобы поправить поиск кнопки/поля под новую вёрстку hh."""
+        d = DATA_DIR / "debug"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"letter_{v['id']}.html").write_text(html or "", encoding="utf-8")
+        db.log(f"  Страница сохранена для разбора: data/debug/letter_{v['id']}.html", "info")
+
     def _letter_step(self, v, letter, timeout):
         """Письмо после отклика: открыть поле, вставить текст, ждать, пока ты нажмёшь «Отправить». -> итог для пометки."""
         page = self.browser.page
@@ -648,6 +662,10 @@ class Worker:
             except PWError:
                 page.wait_for_load_state("domcontentloaded")
         if r.get("status") != "letter_ready":
+            try:
+                self._save_snapshot(v, self.browser.call("() => HHApply.letterSnapshot()"))
+            except Exception:
+                pass
             db.log(f"  ⚠ {v['title']}: не нашёл, куда приложить письмо — добавь вручную (текст в буфере обмена)", "warn")
             return "⚠ письмо не приложено"
         self.waiting_confirm = v["id"]
@@ -683,8 +701,20 @@ class Worker:
             self.browser.page.wait_for_timeout(1500)
             if self.browser.call("() => HHCommon.isCaptchaDetected()"):
                 self.captcha_pause(v["url"])
-            res = self._letter_step(v, v.get("letter") or load_letter(), timeout)
-            note = (v.get("apply_note") or "").replace("Быстрый отклик без письма", "Быстрый отклик").strip(" ·")
+            letter = v.get("letter") or load_letter()
+            res = None
+            if self.apply_mode == "auto":  # в автоматическом режиме письмо отправляем сами
+                try:
+                    self.browser.page.wait_for_timeout(1500)
+                    ok = self.browser.call("l => { HHCommon.PROFILE.coverLetter = l; return HHCommon.attachLetterAfterResponse(document); }", letter)
+                    res = "письмо отправлено" if ok else None
+                except PWError:
+                    pass
+                if not res:
+                    self._save_snapshot(v, self.browser.call("() => HHApply.letterSnapshot()"))
+            if not res:
+                res = self._letter_step(v, letter, timeout)
+            note =(v.get("apply_note") or "").replace("Быстрый отклик без письма", "Быстрый отклик").strip(" ·")
             db.update_vacancy(v["id"], apply_note=f"{note} · {res}" if note else res)
             db.log(f"  {v['title']}: {res}", "success" if res == "письмо отправлено" else "warn")
             self.browser.wait(1)

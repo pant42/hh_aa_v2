@@ -2,6 +2,7 @@
 Все обращения к hh идут изнутри вкладки hh.ru (fetch с твоими куками), как в hh-vacinfo."""
 import subprocess
 import time
+from urllib.parse import urlsplit
 
 from playwright.sync_api import Error as PWError
 from playwright.sync_api import sync_playwright
@@ -109,7 +110,8 @@ class Browser:
         """Рабочая вкладка должна стоять на hh — иначе fetch уйдёт без кук."""
         if not self.alive():
             self.open(self.host)
-        if self.host not in (self.page.url or ""):
+        # Точное совпадение хоста: fetch из account.hh.ru / spb.hh.ru на hh.ru — кросс-доменный, CORS даёт «Failed to fetch»
+        if urlsplit(self.page.url or "").hostname != self.host:
             self.goto(f"https://{self.host}/")
         self.ensure_scripts()
 
