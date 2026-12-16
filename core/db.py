@@ -189,6 +189,16 @@ def chat_closed(chat_id: str):
         _conn.commit()
 
 
+def chats_keep_only(ids) -> int:
+    """Оставить только чаты из свежего разбора hh: прочитанных и удалённых там больше нет — убрать и здесь."""
+    ids = list(ids)
+    with _lock:
+        cur = _conn.execute(f"DELETE FROM chats WHERE id NOT IN ({','.join('?' * len(ids))})" if ids
+                            else "DELETE FROM chats", ids)
+        _conn.commit()
+        return cur.rowcount
+
+
 def chats_list():
     with _lock:
         return [dict(r) for r in _conn.execute("SELECT * FROM chats ORDER BY seen_at DESC")]

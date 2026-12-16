@@ -293,6 +293,12 @@ class Worker:
             c["kind"], c["reason"] = chat_rules.classify(c["message"], c["color"], c["own"])
             db.chat_save(c)
             groups.setdefault(c["kind"], []).append(c)
+        # Список перечитан целиком — переписываем вкладку «Чаты»: чего на hh среди непрочитанных уже нет, убираем.
+        # Если упёрлись в limit, список неполный — тогда ничего не удаляем.
+        if len(found) < limit:
+            gone = db.chats_keep_only(c["id"] for c in unread)
+            if gone:
+                db.log(f"Чаты: убрал {gone} старых — на hh они уже прочитаны или удалены")
         to_close = [c for c in unread if c["kind"] in chat_rules.CLOSE_KINDS]
         keep = [c for c in unread if c["kind"] in ("invite", "question", "unknown")]
         db.log(f"Чатов в списке {len(found)}, непрочитанных {len(unread)}: закрыть {len(to_close)} "
