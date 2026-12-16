@@ -474,9 +474,9 @@ loadChats();
 // ---------------- ✨ AI Help: подборка ИИ-агента по резюме ----------------
 let aiPicks = null;
 const AI_GROUPS = [
-  ['top', '🎯 Подходят больше всего', 5, 'стек, уровень и задачи совпадают с резюме'],
-  ['medium', '👍 Подходят в целом', 10, '1–2 расхождения'],
-  ['stretch', '🚀 Теоретически подходят', 20, 'требования завышены, но по опыту могут пропустить'],
+  ['top', '🎯 Идеально подходят', 0, 'стек, уровень и задачи совпадают с резюме'],
+  ['medium', '👍 Подходят средне', 0, '1–2 расхождения'],
+  ['stretch', '🚀 Мало подходят, но похожи на мою специфику', 0, 'требования завышены или условия хуже, но откликнуться можно'],
 ];
 async function loadAI() {
   aiPicks = await api('/api/agent/picks');
@@ -549,7 +549,7 @@ function renderAI() {
   for (const [g, title, n, hint] of AI_GROUPS) {
     const items = p[g] || [];
     html += `<section class="aigroup" data-group="${g}">
-      <div class="aigroup-head"><h3>${title} <span class="hint">${items.length} из ${n}${items.length - aiActive(g).length ? ` · вычеркнуто ${items.length - aiActive(g).length}` : ''} · ${hint}</span></h3>
+      <div class="aigroup-head"><h3>${title} <span class="hint">${items.length}${n ? ` из ${n}` : ''}${items.length - aiActive(g).length ? ` · вычеркнуто ${items.length - aiActive(g).length}` : ''} · ${hint}</span></h3>
         <div class="row" style="margin:0">
           <button data-ai-export="${g}" title="Скачать группу для нейронки — ответить на анкеты и требования к письму">⇩ Для нейронки</button>
           <button data-ai-apply="${g}" class="primary" title="Откликнуться на простые и подготовленные вакансии группы">Откликнуться</button>
@@ -637,9 +637,11 @@ loadAI();
 // ---------------- 📊 навыки: что чаще требуют в собранных вакансиях ----------------
 let skillStats = [];
 function skillScope() {
-  // Выделенные, а если ничего не выделено — все вакансии текущего списка (с учётом поиска и ❗)
-  const list = visibleRows();
-  return selected.size ? list.filter(r => selected.has(r.id)) : list;
+  // Выделено 2+ — по ним; иначе по всей собранной базе (все вкладки: новые, скрытые, отклики), с учётом поиска.
+  // Раньше считалось только по текущей вкладке — после сортировки там остаётся пара вакансий, и статистика пустая.
+  if (selected.size > 1) return rows.filter(r => selected.has(r.id));
+  const q = $('#q').value.trim().toLowerCase();
+  return rows.filter(r => !q || [r.title, r.company, ...(r.skills || [])].join(' ').toLowerCase().includes(q));
 }
 function computeSkills(vacs) {
   const map = new Map(); // нормализованное имя -> {name, count}
@@ -683,7 +685,7 @@ $('#skillsBtn').onclick = () => {
   skillStats = computeSkills(vacs);
   skillStats.vacs = vacs.length;
   const noSkills = vacs.filter(v => !(v.skills || []).length).length;
-  $('#skillsTitle').textContent = `Навыки: ${skillStats.length} разных по ${vacs.length} вакансиям` + (selected.size ? ' (выделенные)' : '');
+  $('#skillsTitle').textContent = `Навыки: ${skillStats.length} разных по ${vacs.length} вакансиям` + (selected.size > 1 ? ' (выделенные)' : ' (вся база)');
   $('#skillsHint').textContent = 'Считаются «Ключевые навыки» из вакансий hh: сколько вакансий требует навык и какая это доля.' +
     (noSkills ? ` У ${noSkills} вакансий работодатель навыки не указал.` : '');
   $('#skillsFilter').value = '';
