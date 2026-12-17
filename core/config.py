@@ -1,4 +1,4 @@
-"""Загрузка профиля, резюме, письма и ключей из папки config/."""
+"""Загрузка профиля, резюме и письма из папки config/."""
 import tomllib
 from pathlib import Path
 
@@ -22,14 +22,6 @@ def load_profile() -> dict:
         return tomllib.load(f)
 
 
-def load_secrets() -> dict:
-    path = CONFIG_DIR / "secrets.toml"
-    if not path.exists():
-        return {}
-    with open(path, "rb") as f:
-        return tomllib.load(f).get("keys", {})
-
-
 def load_resumes() -> dict[str, str]:
     """{имя файла без .md: текст}"""
     folder = CONFIG_DIR / "resumes"
@@ -37,20 +29,13 @@ def load_resumes() -> dict[str, str]:
     return {p.stem: p.read_text(encoding="utf-8") for p in sorted(folder.glob("*.md"))}
 
 
-def save_resume(name: str, text: str) -> Path:
-    safe = "".join(c if c.isalnum() or c in "-_ " else "_" for c in name).strip()[:60] or "resume"
-    path = CONFIG_DIR / "resumes" / f"{safe}.md"
-    path.write_text(text, encoding="utf-8")
-    return path
-
-
 def load_letter() -> str:
-    # свежий клон: шаблон-пример; своё письмо сохраняется кнопкой «✉ Письмо» в cover_letter.txt
+    # свежий клон: шаблон-пример; своё письмо сохраняется кнопкой «Сопроводительное письмо» в cover_letter.txt
     return local_or_example("cover_letter.txt").read_text(encoding="utf-8").strip()
 
 
 def save_letter(text: str):
-    """Общее сопроводительное письмо (редактируется в дашборде кнопкой «✉ Письмо»)."""
+    """Общее сопроводительное письмо (редактируется в дашборде кнопкой «Сопроводительное письмо»)."""
     (CONFIG_DIR / "cover_letter.txt").write_text(text.strip() + "\n", encoding="utf-8")
 
 

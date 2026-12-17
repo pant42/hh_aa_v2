@@ -1,12 +1,12 @@
-"""Обмен с нейронкой файлами — по схеме твоих скриптов:
-   выгрузка  = pipeline_*.json, как «Для обработки (JSON)» в hh-vacinfo (toPipelineItem / exportPipeline)
-   обработка = config/промпт-обработка.txt + файл(ы) в любом чате
-   ответ     = JSON-массив, как для autoresponder2 (vacancyId, score, decision, reason, answers)"""
+"""Ответы на анкеты через нейронку (шаг 3 «Топ вакансий») и правило «вакансия готова к отклику».
+   выгрузка = exports/pipeline_*.json: вакансии с вопросами анкеты и требованием к письму
+   промпт   = config/промпт-обработка.txt + шаблон письма + резюме
+   ответ    = JSON-массив (vacancyId, decision, reason, answers, letter)"""
 import json
 import re
 import time
 
-from . import db, llm, scoring
+from . import db
 from .config import CONFIG_DIR, ROOT, load_letter, load_profile, local_or_example
 
 EXPORT_DIR = ROOT / "exports"
@@ -51,7 +51,7 @@ def full_prompt() -> str:
     text = local_or_example(PROMPT_FILE.name).read_text(encoding="utf-8").rstrip()
     if "ШАБЛОН СОПРОВОДИТЕЛЬНОГО ПИСЬМА" not in text:  # свой промпт без этого раздела — дописываем заголовок сами
         text += "\n\nМОЙ ШАБЛОН СОПРОВОДИТЕЛЬНОГО ПИСЬМА:"
-    from .agent import candidate_block  # резюме текстом: вложенный файл резюме чаты нередко не читают
+    from .top import candidate_block  # резюме текстом: вложенный файл резюме чаты нередко не читают
     return text + "\n" + load_letter() + "\n\n" + "=" * 66 + "\n" + candidate_block() + "\n"
 
 
@@ -93,7 +93,7 @@ def build_export(ids: list[str]) -> list[dict]:
     Возвращает [{"name": файл, "count": вакансий в нём}] — по count сверяется, сколько нейронка обработала."""
     profile = load_profile()
     exp = profile.get("export", {})
-    rows = [r for r in (db.get_vacancy(i) for i in ids) if r and r["status"] not in ("applied", "responded_before")]
+    rows = [r for r in (db.get_vacancy(i) for i in ids) if r and r["status"] not in db.SENT_STATUSES]
     if not rows:
         raise ValueError("Нечего выгружать: нет вакансий")
     items = [to_pipeline_item(v, exp.get("description_max", 2500)) for v in rows]
@@ -111,6 +111,19 @@ def build_export(ids: list[str]) -> list[dict]:
            + ", ".join(f"{f['name']} ({f['count']})" for f in names)
            + ". Проверь, что нейронка обработала столько же — при больших файлах бывают потери", "success")
     return names
+
+
+def extract_json(text: str):
+    """Достаёт JSON из ответа модели: убирает ```json, берёт первый {...} или [...]."""
+    t = re.sub(r"```(?:json)?", "", text).strip()
+    for open_c, close_c in (("{", "}"), ("[", "]")):
+        start, end = t.find(open_c), t.rfind(close_c)
+        if start != -1 and end > start:
+            try:
+                return json.loads(t[start:end + 1])
+            except ValueError:
+                continue
+    raise ValueError("В ответе нет корректного JSON")
 
 
 def _last_complete_item_end(text: str) -> int:
@@ -142,10 +155,10 @@ def parse_answer_file(text: str) -> tuple[list, bool]:
     start_arr, start_obj = t.find("["), t.find("{")
     if start_obj != -1 and (start_arr == -1 or start_obj < start_arr):
         try:
-            data = llm.extract_json(t)
+            data = extract_json(t)
             if isinstance(data, dict) and isinstance(data.get("results"), list):
                 return data["results"], False
-        except llm.LLMError:
+        except ValueError:
             pass
     if start_arr == -1:
         raise ValueError("в файле нет JSON-массива")
@@ -171,12 +184,36 @@ def _norm(s) -> str:
     return " ".join(str(s or "").split()).lower()
 
 
+def missing_answers(v: dict) -> list[dict]:
+    """Обязательные вопросы без ответа. На hh обязательны все вопросы анкеты (кроме нераспознанных)."""
+    return [q for q in v.get("questions") or [] if _empty(q.get("answer")) and q.get("type") != "unknown"]
+
+
+def readiness(v: dict) -> tuple[str, str | None]:
+    """Единое правило для всех мест (сбор, ответ нейронки, ручное заполнение, отклик) -> (статус, пометка).
+    ready — можно откликаться; needs_answers — нет ответов на вопросы или письмо не выполняет требование ✉."""
+    if v.get("status") in db.SENT_STATUSES:
+        return v["status"], v.get("apply_note")
+    missing = missing_answers(v)
+    if missing:
+        return "needs_answers", f"нет ответа на {len(missing)} вопр."
+    if v.get("letter_hint"):
+        letter = v.get("letter") or ""
+        lost = letter_problems(v["letter_hint"], letter or load_letter())
+        if lost or not letter.strip() or letter.strip() == load_letter().strip():
+            return "needs_answers", "✉ письмо не выполняет требование работодателя" + (
+                f": нет {', '.join('«' + t + '»' for t in lost)}" if lost else "")
+    if v.get("has_tests") and not v.get("questions"):
+        return "ready", "анкета соберётся при отклике"
+    return "ready", None
+
+
 def apply_result(text: str) -> dict:
-    """Загружает ответ нейронки в базу. Выдуманные id отбрасывает, название/ссылку берёт из базы, а не со слов модели."""
-    profile = load_profile()
+    """Загружает ответ нейронки: ответы на вопросы и письма под требование ✉.
+    Выдуманные id отбрасывает, название и ссылку берёт из базы, а не со слов модели."""
     items, truncated = parse_answer_file(text)
-    st = {"vacancies": 0, "apply": 0, "maybe": 0, "skip": 0, "answers": 0, "ready": 0, "needs_answers": 0,
-          "unknown_ids": 0, "truncated": truncated, "unprocessed": 0, "letters": 0, "letter_missing": 0, "hints_found": 0}
+    st = {"vacancies": 0, "answers": 0, "ready": 0, "needs_answers": 0, "skip": 0,
+          "unknown_ids": 0, "truncated": truncated, "letters": 0}
     for r in items:
         if not isinstance(r, dict):
             continue
@@ -185,20 +222,15 @@ def apply_result(text: str) -> dict:
         if not v:
             st["unknown_ids"] += 1
             continue
-        decision = str(r.get("decision") or r.get("verdict") or "").strip().lower()
+        decision = str(r.get("decision") or "").strip().lower()
         if decision not in ("apply", "maybe", "skip"):
-            st["unprocessed"] += 1  # загрузили сам pipeline, а не ответ — пропускаем
-            continue
+            continue  # загрузили саму выгрузку, а не ответ
         st["vacancies"] += 1
-        st[decision] += 1
-        upd = {"llm_verdict": decision, "llm_summary": r.get("reason") or r.get("summary"),
-               "llm_pros": r.get("pros") or [], "llm_cons": r.get("cons") or []}
-        try:
-            upd["llm_score"] = max(0, min(100, int(float(r.get("score")))))
-        except (TypeError, ValueError):
-            pass
+        upd = {"llm_summary": ("нейронка советует пропустить: " if decision == "skip" else "")
+                              + str(r.get("reason") or "").strip() or None}
+        st["skip"] += decision == "skip"
 
-        # Ответы: по тексту вопроса (формат autoresponder2) или по index
+        # Ответы: по тексту вопроса или по index
         qs = v.get("questions") or []
         for a in r.get("answers") or []:
             if not isinstance(a, dict) or _empty(a.get("answer")):
@@ -206,7 +238,7 @@ def apply_result(text: str) -> dict:
             q = next((x for x in qs if _norm(x["question"]) == _norm(a.get("question"))), None)
             if q is None and str(a.get("index", "")).isdigit() and int(a["index"]) < len(qs):
                 q = qs[int(a["index"])]
-            if q is None and a.get("question"):  # вопрос, которого не было в базе (собран не нами) — добавляем
+            if q is None and a.get("question"):  # вопрос, которого не было в базе — добавляем
                 q = {k: a[k] for k in ("question", "type", "options", "customOptions") if k in a}
                 qs.append(q)
             if q is not None:
@@ -214,49 +246,27 @@ def apply_result(text: str) -> dict:
                 st["answers"] += 1
         if qs:
             upd["questions"] = qs
-        # Требование, которое нашла сама нейронка (детектор его не знал) — запоминаем, дальше оно проверяется как обычное.
-        # Берём, только если такая фраза действительно есть в описании: выдуманное нейронкой не принимаем
+        # Требование ✉, которое нашла сама нейронка: берём, только если фраза действительно есть в описании
         found = r.get("letterRequirement")
         if not v.get("letter_hint") and isinstance(found, str) and found.strip():
             frag = re.sub(r"\s+", " ", found).strip(" .…\"«»")[:60].lower()
             if frag and frag in re.sub(r"\s+", " ", v.get("description") or "").lower():
-                upd["letter_hint"] = v["letter_hint"] = found.strip()
-                st["hints_found"] += 1
+                upd["letter_hint"] = found.strip()
         if isinstance(r.get("letter"), str) and r["letter"].strip():
             # письмо под требование работодателя; модель иногда пишет переносы как буквальные «\n»
             upd["letter"] = r["letter"].replace("\\n", "\n").strip()
             st["letters"] += 1
-
-        if v["status"] in ("new", "shortlist", "needs_answers", "failed", "hidden"):
-            if decision == "skip":
-                upd["status"], upd["apply_note"] = "hidden", "нейронка: skip"
-            elif decision == "apply":
-                missing = [q for q in qs if _empty(q.get("answer")) and q.get("type") != "unknown"]
-                upd["status"] = "needs_answers" if missing else "ready"
-                upd["apply_note"] = f"без ответа: {len(missing)}" if missing else (
-                    "анкета соберётся при отклике" if v.get("has_tests") and not qs else None)
-                # Своё письмо храним только если нейронка его написала; иначе при отклике уйдёт текущий общий шаблон
-                cur_letter = upd.get("letter") or v.get("letter") or load_letter()
-                if v.get("letter_hint"):
-                    lost = letter_problems(v["letter_hint"], cur_letter)
-                    if lost or cur_letter.strip() == load_letter().strip():
-                        # Требование не выполнено — на «Отклики» со статусом «нужны ответы», чтобы поправить письмо
-                        upd["status"] = "needs_answers"
-                        upd["apply_note"] = "✉ письмо не выполняет требование работодателя" + (
-                            f": нет {', '.join('«' + t + '»' for t in lost)}" if lost else "")
-                        st["letter_missing"] += 1
-                st[upd["status"]] += 1
         v.update(upd)
-        upd["final_score"] = scoring.final_score(v, profile)
+        upd["status"], upd["apply_note"] = readiness(v)
+        if upd["status"] in st:
+            st[upd["status"]] += 1
         db.update_vacancy(v["id"], **upd)
-    msg = (f"Ответ нейронки: apply {st['apply']}, maybe {st['maybe']}, skip {st['skip']}; ответов на вопросы {st['answers']}; "
+    msg = (f"Ответы нейронки загружены: вакансий {st['vacancies']}, ответов на вопросы {st['answers']}; "
            f"готовы к отклику {st['ready']}, нужны ответы {st['needs_answers']}")
     if st["letters"]:
         msg += f"; писем под требование ✉: {st['letters']}"
-    if st["hints_found"]:
-        msg += f"; нейронка нашла новых требований ✉: {st['hints_found']}"
-    if st["letter_missing"]:
-        msg += f"; ✉ требование к письму не выполнено: {st['letter_missing']} (смотри «Отклики»)"
+    if st["skip"]:
+        msg += f"; нейронка советует пропустить: {st['skip']}"
     if st["unknown_ids"]:
         msg += f"; выдуманных/чужих id отброшено {st['unknown_ids']}"
     if truncated:

@@ -1,15 +1,15 @@
-"""Агентский доступ: выгрузка вакансий для ИИ-агента и чтение его подборки (вкладка AI Help).
+"""«Топ вакансий»: нейронка сортирует собранные вакансии по резюме в три группы.
 
-Файлы (все в data/agent/):
-  vacancies.json — что смотреть: вакансии из списка в компактном виде (пишет система)
-  picks.json     — что агент выбрал: top (5), medium (10), stretch (20) с объяснениями (пишет агент)
-Резюме — config/resumes/*.md, пожелания — config/profile.toml. Инструкция для агента — AGENT.md.
+Два пути, результат один — data/agent/picks.json:
+  чат (DeepSeek, ChatGPT…) — exports/podborka_*.json + промпт → ответ загружается в дашборд (можно частями);
+  ИИ-агент с доступом к папке — читает data/agent/vacancies.json и пишет picks.json сам (AGENT.md).
+Группы: top (5), medium (10), stretch (20), у каждой вакансии — почему подходит и риски.
 """
 import json
 import time
 
 from . import db
-from .config import CONFIG_DIR, DATA_DIR, ROOT, load_profile, load_resumes, local_or_example
+from .config import CONFIG_DIR, DATA_DIR, load_profile, load_resumes, local_or_example
 
 AGENT_DIR = DATA_DIR / "agent"
 VACANCIES_FILE = AGENT_DIR / "vacancies.json"
@@ -39,9 +39,14 @@ def vacancy_card(v: dict, desc_max: int = 1500) -> dict:
     }
 
 
-def export_vacancies(statuses=("new", "shortlist", "ready", "needs_answers")) -> dict:
+def _open_vacancies() -> list[dict]:
+    """Вакансии, на которые ещё не откликались."""
+    return [v for v in db.list_vacancies() if v["status"] not in db.SENT_STATUSES]
+
+
+def export_vacancies() -> dict:
     """Пишет data/agent/vacancies.json и возвращает его содержимое."""
-    rows = db.list_vacancies(list(statuses))
+    rows = _open_vacancies()
     me = load_profile().get("me", {})
     doc = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M"),
@@ -93,6 +98,11 @@ def save_picks(data: dict) -> dict:
     return {"saved": {g: len(clean[g]) for g in GROUPS}, "dropped_ids": dropped}
 
 
+def clear_picks():
+    if PICKS_FILE.exists():
+        PICKS_FILE.unlink()
+
+
 def strike_pick(vid: str, struck: bool) -> bool:
     """Вычеркнуть (struck=True) или вернуть вакансию в подборке. Из подборки она не пропадает:
     вычеркнутые не попадают в экспорт и в кнопки группы, но их можно вернуть."""
@@ -114,7 +124,7 @@ def strike_pick(vid: str, struck: bool) -> bool:
 
 
 def picks_with_vacancies() -> dict:
-    """Подборка + свежие данные вакансий из базы — для вкладки AI Help."""
+    """Подборка + свежие данные вакансий из базы — для вкладки «Топ вакансий»."""
     p = load_picks()
     if not p or p.get("error"):
         return p
@@ -127,9 +137,6 @@ def picks_with_vacancies() -> dict:
                 items.append({**it, "vacancy": vacancy_card(v, desc_max=0)})
         out[g] = items
     return out
-
-
-AGENT_MD_HINT = ROOT / "AGENT.md"
 
 
 # ============================================================
@@ -174,11 +181,11 @@ def pick_prompt() -> str:
     return text + "\n\n" + candidate_block() + "\n"
 
 
-def build_pick_export(statuses=("new", "shortlist", "ready", "needs_answers")) -> list[dict]:
-    """exports/podborka_<дата>[_partNofM].json — вакансии для подборки AI Help.
+def build_pick_export() -> list[dict]:
+    """exports/podborka_<дата>[_partNofM].json — вакансии для «Топ вакансий».
     Возвращает [{"name": файл, "count": вакансий в нём}]."""
     from .exchange import EXPORT_DIR
-    rows = db.list_vacancies(list(statuses))
+    rows = _open_vacancies()
     if not rows:
         raise ValueError("Нечего выгружать: в списке нет вакансий")
     cards = []
@@ -198,7 +205,7 @@ def build_pick_export(statuses=("new", "shortlist", "ready", "needs_answers")) -
         (EXPORT_DIR / name).write_text("[\n" + ",\n".join(json.dumps(c, ensure_ascii=False) for c in part) + "\n]",
                                        encoding="utf-8")
         names.append({"name": name, "count": len(part)})
-    db.log(f"AI Help: выгружено {len(cards)} вакансий для подборки → {len(names)} файл(ов): "
+    db.log(f"Топ вакансий: выгружено {len(cards)} вакансий для подборки → {len(names)} файл(ов): "
            + ", ".join(f"{f['name']} ({f['count']})" for f in names)
            + ". Проверь, что нейронка оценила столько же — при больших файлах бывают потери", "success")
     return names

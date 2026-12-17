@@ -1,4 +1,4 @@
-"""SQLite-хранилище: вакансии, банк ответов, журнал."""
+"""SQLite-хранилище: вакансии, банк ответов, чаты, журнал."""
 import json
 import re
 import sqlite3
@@ -11,7 +11,17 @@ DB_PATH = DATA_DIR / "hh.sqlite"
 _lock = threading.RLock()
 
 # Колонки, которые хранятся как JSON
-JSON_COLS = {"skills", "requirements", "rule_breakdown", "llm_pros", "llm_cons", "questions", "resume_match"}
+JSON_COLS = {"skills", "requirements", "questions"}
+
+# Статусы вакансии:
+#   needs_answers — есть вопросы анкеты без ответа или письмо не выполняет требование работодателя
+#   ready         — можно откликаться
+#   failed        — отклик не удался (можно повторить)
+#   applied       — отклик отправлен
+#   responded_before — отклик был раньше (видно на hh); в списках не показывается
+#   archived      — после «Очистить весь список»: в списках не показывается, нужен, чтобы не откликнуться повторно
+HIDDEN_STATUSES = ("responded_before", "archived")
+SENT_STATUSES = ("applied", "responded_before", "archived")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS vacancies (
@@ -21,15 +31,10 @@ CREATE TABLE IF NOT EXISTS vacancies (
     experience TEXT, work_format TEXT, area TEXT,
     skills TEXT, requirements TEXT, description TEXT,
     has_tests INTEGER, search_query TEXT,
-    rule_score INTEGER, rule_breakdown TEXT, skip_reason TEXT,
-    resume_best TEXT, resume_match TEXT,
-    llm_score INTEGER, llm_verdict TEXT, llm_summary TEXT, llm_pros TEXT, llm_cons TEXT,
-    final_score INTEGER,
-    -- new | shortlist | hidden | ready | needs_answers | applied | failed | responded_before
     letter_hint TEXT,
-    status TEXT DEFAULT 'new',
+    status TEXT,
     questions TEXT, questions_status TEXT,
-    letter TEXT, apply_note TEXT,
+    letter TEXT, apply_note TEXT, llm_summary TEXT,
     collected_at REAL, applied_at REAL, updated_at REAL
 );
 CREATE TABLE IF NOT EXISTS answer_bank (
@@ -57,9 +62,10 @@ _conn = connect()
 _conn.executescript(SCHEMA)
 # Новые колонки для старых баз
 _cols = {r[1] for r in _conn.execute("PRAGMA table_info(vacancies)")}
-if "letter_hint" not in _cols:
-    _conn.execute("ALTER TABLE vacancies ADD COLUMN letter_hint TEXT")  # требование к сопроводительному письму
-    _conn.commit()
+for _c in ("letter_hint", "llm_summary"):
+    if _c not in _cols:
+        _conn.execute(f"ALTER TABLE vacancies ADD COLUMN {_c} TEXT")
+_conn.commit()
 
 
 def _decode(row):
@@ -76,10 +82,7 @@ def _decode(row):
 
 
 def _encode(data: dict) -> dict:
-    out = {}
-    for k, v in data.items():
-        out[k] = json.dumps(v, ensure_ascii=False) if k in JSON_COLS and v is not None else v
-    return out
+    return {k: json.dumps(v, ensure_ascii=False) if k in JSON_COLS and v is not None else v for k, v in data.items()}
 
 
 def upsert_vacancy(data: dict):
@@ -110,38 +113,25 @@ def known_ids() -> set[str]:
         return {r[0] for r in _conn.execute("SELECT id FROM vacancies")}
 
 
-def list_vacancies(statuses=None, order="final_score DESC, rule_score DESC"):
-    q = "SELECT * FROM vacancies"
-    args = []
-    if statuses:
-        q += f" WHERE status IN ({', '.join('?' * len(statuses))})"
-        args = list(statuses)
-    q += f" ORDER BY {order}"
+def list_vacancies() -> list[dict]:
+    """Вакансии для вкладок: всё, кроме скрытых служебных статусов. Свежесобранные сверху."""
     with _lock:
-        return [_decode(r) for r in _conn.execute(q, args)]
+        rows = _conn.execute(f"SELECT * FROM vacancies WHERE status NOT IN ({', '.join('?' * len(HIDDEN_STATUSES))}) "
+                             "ORDER BY collected_at DESC", HIDDEN_STATUSES)
+        return [_decode(r) for r in rows]
 
 
-def delete_by_status(statuses) -> int:
-    """Удаляет вакансии с этими статусами (отправленные и «уже откликались» не трогаем никогда)."""
-    statuses = [s for s in statuses if s not in ("applied", "responded_before")]
+def clear_all() -> int:
+    """«Очистить весь список»: вакансии и чаты удаляются. Отправленные отклики остаются невидимой отметкой
+    (archived) — иначе следующий сбор предложил бы откликнуться на них снова. -> сколько вакансий убрано из списков."""
     with _lock:
-        n = _conn.execute(f"DELETE FROM vacancies WHERE status IN ({', '.join('?' * len(statuses))})", statuses).rowcount
+        n = _conn.execute(f"SELECT COUNT(*) FROM vacancies WHERE status NOT IN ({', '.join('?' * len(HIDDEN_STATUSES))})",
+                          HIDDEN_STATUSES).fetchone()[0]
+        _conn.execute("UPDATE vacancies SET status='archived' WHERE status IN ('applied', 'responded_before')")
+        _conn.execute("DELETE FROM vacancies WHERE status != 'archived'")
+        _conn.execute("DELETE FROM chats")
         _conn.commit()
     return n
-
-
-def delete_ids(ids) -> tuple[int, int]:
-    """Удаляет выбранные вакансии. Те, на которые отклик уже отправлен, оставляет — чтобы не откликнуться повторно.
-    -> (удалено, оставлено)"""
-    ids = [str(i) for i in ids]
-    if not ids:
-        return 0, 0
-    marks = ", ".join("?" * len(ids))
-    with _lock:
-        kept = _conn.execute(f"SELECT COUNT(*) FROM vacancies WHERE id IN ({marks}) AND status IN ('applied','responded_before')", ids).fetchone()[0]
-        n = _conn.execute(f"DELETE FROM vacancies WHERE id IN ({marks}) AND status NOT IN ('applied','responded_before')", ids).rowcount
-        _conn.commit()
-    return n, kept
 
 
 def clear_template_letters(template: str) -> int:
@@ -170,6 +160,14 @@ def backfill_letter_hints(detect, template: str = "") -> int:
     return changed
 
 
+def applied_today() -> int:
+    start = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
+    with _lock:
+        return _conn.execute("SELECT COUNT(*) FROM vacancies WHERE status IN ('applied', 'archived') AND applied_at>=?",
+                             (start,)).fetchone()[0]
+
+
+# ---------------- чаты ----------------
 def chat_save(c: dict):
     """Чат из последнего разбора. closed_at не затираем: однажды закрытый так и помечен."""
     with _lock:
@@ -204,17 +202,6 @@ def chats_list():
         return [dict(r) for r in _conn.execute("SELECT * FROM chats ORDER BY seen_at DESC")]
 
 
-def counts() -> dict:
-    with _lock:
-        return {r[0]: r[1] for r in _conn.execute("SELECT status, COUNT(*) FROM vacancies GROUP BY status")}
-
-
-def applied_today() -> int:
-    start = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
-    with _lock:
-        return _conn.execute("SELECT COUNT(*) FROM vacancies WHERE status='applied' AND applied_at>=?", (start,)).fetchone()[0]
-
-
 # ---------------- банк ответов ----------------
 def question_key(question: str, qtype: str = "", options=None) -> str:
     norm = re.sub(r"[^\w]+", " ", (question or "").lower()).strip()
@@ -228,7 +215,7 @@ def bank_get(question, qtype="", options=None):
     return json.loads(row[0]) if row else None
 
 
-def bank_put(question, qtype, options, answer, source="user"):
+def bank_put(question, qtype, options, answer, source="ты"):
     if answer in ("", None, []):
         return
     with _lock:
@@ -237,24 +224,6 @@ def bank_put(question, qtype, options, answer, source="user"):
             "ON CONFLICT(key) DO UPDATE SET answer=excluded.answer, source=excluded.source, updated_at=excluded.updated_at",
             (question_key(question, qtype, options), question, qtype, json.dumps(options or [], ensure_ascii=False),
              json.dumps(answer, ensure_ascii=False), source, time.time()))
-        _conn.commit()
-
-
-def bank_list():
-    with _lock:
-        rows = _conn.execute("SELECT * FROM answer_bank ORDER BY updated_at DESC").fetchall()
-    out = []
-    for r in rows:
-        d = dict(r)
-        d["options"] = json.loads(d["options"] or "[]")
-        d["answer"] = json.loads(d["answer"])
-        out.append(d)
-    return out
-
-
-def bank_delete(key):
-    with _lock:
-        _conn.execute("DELETE FROM answer_bank WHERE key=?", (key,))
         _conn.commit()
 
 

@@ -1,8 +1,6 @@
 // ============================================================
-//  HH COMMON — общие данные и утилиты для всех скриптов HH
-//  Подключается через @require ПЕРЕД основным скриптом:
-//    hh-autoapply.user.js, hh-autoresponder.user.js, hh-vacinfo.user.js
-//  Всё доступно через window.HHCommon.
+//  HH COMMON — общие утилиты для collect.js, apply.js и chats.js.
+//  Подключается в каждую вкладку hh первым; всё доступно через window.HHCommon.
 // ============================================================
 window.HHCommon = (function () {
     'use strict';
@@ -15,13 +13,6 @@ window.HHCommon = (function () {
         // v2 подставляет сюда письмо из config/cover_letter.txt перед каждым откликом
         coverLetter: '',
     };
-
-    const CAPTCHA_IGNORE_WARNING =
-        'ВНИМАНИЕ!\n\n' +
-        'Работа без остановки с игнорированием капчи возможна, но за корректную работу скрипта, ' +
-        'сохранность аккаунта и корректную обработку откликов никто не отвечает.\n\n' +
-        'При капче скрипт закроет её окно, пропустит вакансию и продолжит.\n\n' +
-        'Включить?';
 
     // ============================================================
     //  DOM-УТИЛИТЫ
@@ -52,18 +43,6 @@ window.HHCommon = (function () {
     // Элемент реально отображается (hh держит закрытые модалки в DOM)
     function isVisible(el) {
         return !!el && document.documentElement.contains(el) && el.getClientRects().length > 0;
-    }
-
-    // Текст страницы с коротким кэшем: циклы опроса (каждые 100–300 мс) не перечитывают
-    // огромный DOM по нескольку раз за итерацию
-    const PAGE_TEXT_TTL = 200;
-    let pageTextCache = { at: 0, text: '' };
-    function pageText() {
-        const now = Date.now();
-        if (now - pageTextCache.at > PAGE_TEXT_TTL) {
-            pageTextCache = { at: now, text: textWithoutScripts(document.body) };
-        }
-        return pageTextCache.text;
     }
 
     /**
@@ -99,18 +78,6 @@ window.HHCommon = (function () {
     function isRespondedDocument(doc) {
         if (qsa(RESPONDED_SELECTOR, doc).some(el => !el.closest(SERP_CARD_SELECTOR))) return true;
         return RESPONDED_TEXT_RE.test(textWithoutScripts(doc.body, SERP_CARD_SELECTOR));
-    }
-
-    // Экранирование для вставки в innerHTML (данные со страницы пишет работодатель)
-    function escapeHtml(value) {
-        return String(value == null ? '' : value)
-            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-    }
-
-    // Только http(s)-ссылки: javascript: и прочее в href не пускаем
-    function safeUrl(value) {
-        return /^https?:\/\//i.test(String(value || '')) ? String(value) : '#';
     }
 
     function detectPageType() {
@@ -159,40 +126,8 @@ window.HHCommon = (function () {
         target.click();
     }
 
-    function pressEscape(target) {
-        const opts = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true };
-        target.dispatchEvent(new KeyboardEvent('keydown', opts));
-        target.dispatchEvent(new KeyboardEvent('keyup', opts));
-    }
-
     function visibleDialogs() {
         return qsa('[role="dialog"]').filter(isVisible);
-    }
-
-    // Закрывает модальное окно: кнопка с текстом → крестик в шапке → Escape
-    async function closeDialog(dialog, buttonText) {
-        if (!dialog) return true;
-        const candidates = [];
-        if (buttonText) {
-            const footer = qs('[data-qa="modal-footer"]', dialog) || dialog;
-            const byText = qsa('button, [role="button"]', footer).find(b => normText(b.textContent) === buttonText);
-            if (byText) candidates.push(byText);
-        }
-        const headerBtn = qs('[data-qa="modal-header"] button', dialog);
-        if (headerBtn) candidates.push(headerBtn);
-        const qaClose = qs('[data-qa="response-popup-close"]', dialog);
-        if (qaClose) candidates.push(qaClose);
-
-        for (const btn of candidates) {
-            try { btn.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' }); } catch (e) { /* не критично */ }
-            realClick(btn);
-            await wait(500);
-            if (!isVisible(dialog)) return true;
-        }
-        pressEscape(dialog);
-        pressEscape(document);
-        await wait(500);
-        return !isVisible(dialog);
     }
 
     // ============================================================
@@ -493,136 +428,11 @@ window.HHCommon = (function () {
         return !!doc.querySelector(CAPTCHA_SELECTOR) || CAPTCHA_TEXT_RE.test(textWithoutScripts(doc.body));
     }
 
-    // Закрыть окно капчи. true — закрыто
-    async function dismissCaptchaDialog() {
-        const dialog = getCaptchaDialog();
-        if (!dialog) return false;
-        captchaFullText.at = 0;
-        return closeDialog(dialog, null);
-    }
-
-    // ============================================================
-    //  ПАНЕЛИ: лог, перетаскивание, модалки, скачивание
-    // ============================================================
-    const LOG_STYLES = {
-        info: 'color: #2196F3; font-weight: bold',
-        success: 'color: #4CAF50; font-weight: bold',
-        warn: 'color: #FF9800; font-weight: bold',
-        error: 'color: #F44336; font-weight: bold',
-        step: 'color: #9C27B0; font-weight: bold',
-    };
-
-    /**
-     * Логгер: пишет в консоль и в лог-панель скрипта.
-     * @param {string} prefix - префикс в консоли, например '[HH-AutoApply]'
-     * @param {string} logElId - id контейнера лога в панели
-     * @param {string} classPrefix - префикс CSS-класса строки ('log-' → 'log-info')
-     */
-    function createLogger(prefix, logElId, classPrefix = 'log-') {
-        return function log(msg, type = 'info') {
-            console.log(`%c${prefix} ${msg}`, LOG_STYLES[type] || LOG_STYLES.info);
-            const logEl = document.getElementById(logElId);
-            if (!logEl) return;
-            const line = document.createElement('div');
-            line.className = classPrefix + type;
-            line.textContent = `[${new Date().toLocaleTimeString('ru-RU')}] ${msg}`;
-            logEl.appendChild(line);
-            // Ограничиваем количество строк, чтобы не разрастался DOM
-            while (logEl.children.length > 200) logEl.removeChild(logEl.firstChild);
-            logEl.scrollTop = logEl.scrollHeight;
-        };
-    }
-
-    // Перетаскивание панели за шапку с запоминанием позиции
-    function initDragDrop(panel, headerId, posKey) {
-        const header = document.getElementById(headerId);
-        if (!header) return;
-        let offX = 0;
-        let offY = 0;
-
-        const saved = GM_getValue(posKey, null);
-        if (saved) {
-            panel.style.bottom = 'auto';
-            panel.style.right = 'auto';
-            panel.style.left = saved.left;
-            panel.style.top = saved.top;
-        }
-
-        header.addEventListener('mousedown', (e) => {
-            if (e.target.closest('button, input, [data-no-drag]')) return;
-            const rect = panel.getBoundingClientRect();
-            offX = e.clientX - rect.left;
-            offY = e.clientY - rect.top;
-            panel.style.bottom = 'auto';
-            panel.style.right = 'auto';
-            panel.style.margin = '0';
-            document.addEventListener('mousemove', onMove);
-            document.addEventListener('mouseup', onUp);
-        });
-
-        function onMove(e) {
-            panel.style.left = (e.clientX - offX) + 'px';
-            panel.style.top = (e.clientY - offY) + 'px';
-        }
-
-        function onUp() {
-            document.removeEventListener('mousemove', onMove);
-            document.removeEventListener('mouseup', onUp);
-            GM_setValue(posKey, { left: panel.style.left, top: panel.style.top });
-        }
-    }
-
-    // Модальное окно поверх страницы. bodyHTML должен быть уже экранирован.
-    function showModal({ color, bodyBg, bodyHTML }) {
-        const overlay = document.createElement('div');
-        overlay.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.7);z-index:1000000;display:flex;align-items:center;justify-content:center;';
-        const modal = document.createElement('div');
-        modal.style.cssText = `background:${bodyBg};border:2px solid ${color};border-radius:12px;padding:24px;max-width:600px;width:90%;max-height:80vh;overflow-y:auto;color:#eee;font-family:sans-serif;`;
-        modal.innerHTML = `${bodyHTML}<br>`;
-        const closeBtn = document.createElement('button');
-        closeBtn.textContent = 'Закрыть';
-        closeBtn.style.cssText = `padding:8px 24px;background:${color};color:white;border:none;border-radius:6px;cursor:pointer;font-size:14px;`;
-        closeBtn.onclick = () => overlay.remove();
-        modal.appendChild(closeBtn);
-        overlay.appendChild(modal);
-        overlay.onclick = (e) => { if (e.target === overlay) overlay.remove(); };
-        document.body.appendChild(overlay);
-        return overlay;
-    }
-
-    // Карточка вакансии в списке модалки: { title, company, link, reason? }
-    function listItemHTML(item, idx, borderColor, bg) {
-        const reason = item.reason ? `<br><span style="color:#d29922;">${escapeHtml(item.reason)}</span>` : '';
-        return `
-            <div style="margin:8px 0;padding:8px;background:${bg};border-radius:6px;border-left:3px solid ${borderColor};">
-                <strong>${idx}. ${escapeHtml(item.title)}</strong> <span style="color:#aaa;">(${escapeHtml(item.company || '?')})</span><br>
-                <a href="${escapeHtml(safeUrl(item.link))}" target="_blank" rel="noopener" style="color:#58a6ff;word-break:break-all;">${escapeHtml(item.link)}</a>${reason}
-            </div>
-        `;
-    }
-
-    function download(filename, content, mime) {
-        const blob = new Blob([content], { type: mime });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-    }
-
-    function todayStr() {
-        return new Date().toISOString().split('T')[0]; // 'YYYY-MM-DD'
-    }
-
     return {
-        PROFILE, CAPTCHA_IGNORE_WARNING,
-        wait, waitFor, qs, qsa, normText, isVisible, pageText, textWithoutScripts, isRespondedDocument, escapeHtml, safeUrl,
-        detectPageType, vacancyIdFromUrl, setNativeValue, realClick, pressEscape, visibleDialogs, closeDialog,
+        PROFILE,
+        wait, waitFor, qs, qsa, normText, isVisible, textWithoutScripts, isRespondedDocument,
+        detectPageType, vacancyIdFromUrl, setNativeValue, realClick,
         QUESTION_SELECTORS, isRespondedCard, parseQuestions, answerQuestion, LETTER_SELECTORS, findLetterToggle, findLetterField, findLetterSubmit, attachLetterAfterResponse,
-        isCaptchaDetected, getCaptchaDialog, isCaptchaDocument, dismissCaptchaDialog,
-        createLogger, initDragDrop, showModal, listItemHTML, download, todayStr,
+        isCaptchaDetected, isCaptchaDocument,
     };
 })();

@@ -1,20 +1,21 @@
-"""Конвейер: сбор → скоринг → (нейронка) → подготовка анкет → отклик. Всё выполняется в одном рабочем потоке."""
+"""Рабочий поток: сбор вакансий → отклики, плюс разбор чатов. Задачи выполняются по одной."""
 import queue
 import random
 import threading
 import time
 import traceback
-from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit, urlunsplit
+import re
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 from playwright.sync_api import Error as PWError
 
 from . import chats as chat_rules
-from . import db, exchange, letter_req, llm, scoring
+from . import db, exchange, letter_req
 from .browser import Browser
-from .config import DATA_DIR, load_letter, load_profile, load_resumes, own_letter, save_resume
+from .config import DATA_DIR, load_letter, load_profile
 
-
-MODE_RU = {"confirm": "жму сам", "auto": "автоматически", "dry": "тест без отправки"}
+MODE_RU = {"confirm": "жму сам", "auto": "автоматически"}
+NDFL = 0.87  # «до вычета налогов» -> на руки
 
 
 class Stopped(Exception):
@@ -61,8 +62,6 @@ class Worker:
                 getattr(self, "job_" + name)(**kw)
             except Stopped:
                 db.log("Остановлено", "warn")
-            except llm.LLMError as e:
-                db.log(f"Нейронка: {e}", "error")
             except Exception as e:  # noqa: BLE001 — рабочий поток не должен умирать
                 db.log(f"Ошибка в «{name}»: {e}", "error")
                 traceback.print_exc()
@@ -81,23 +80,18 @@ class Worker:
         self.browser.open(p["search"].get("host", "hh.ru"))
         db.log("Браузер открыт. Войди в hh.ru в этом окне (один раз — профиль сохранится)", "success")
 
-    def job_collect(self, url: str | None = None, pages: int | None = None):
-        """Сбор по ссылке поиска hh (из дашборда) или, если её нет, по запросам из profile.toml."""
-        p = load_profile()
-        s = p["search"]
-        if url:
-            host = urlsplit(url).hostname or s.get("host", "hh.ru")
-            sources = [(url, url)]
-        else:
-            host = s.get("host", "hh.ru")
-            sources = [(q, f"https://{host}/search/vacancy?text={quote_plus(q)}&{s.get('params', '')}") for q in s["queries"]]
+    def job_collect(self, url: str, pages: int = 10):
+        """Сбор по ссылке поиска hh: выдача → страницы новых вакансий → вопросы анкеты."""
+        s = load_profile()["search"]
+        host = urlsplit(url).hostname or s.get("host", "hh.ru")
+        sources = [(url, url)]
         self.browser.open(host)
         self.browser.host = host
         self.browser.ensure_hh()
         if not self.browser.logged_in():
             db.log("Похоже, ты не вошёл в hh — сбор пойдёт, но анкеты и отклики будут недоступны", "warn")
         delay = s.get("step_delay_ms", 1500) / 1000
-        pages = int(pages or s.get("pages_per_query", 3))
+        pages = int(pages or 10)
         known = db.known_ids()
         found: dict[str, dict] = {}
         for label, base in sources:
@@ -139,7 +133,6 @@ class Worker:
         db.log(f"Всего в выдаче {len(found)}: с пометкой «вы откликались» {responded} (их страницы не загружаю), "
                f"уже есть в базе {len(found) - responded - len(new)}, новых {len(new)} — загружаю их страницы", "step")
 
-        profile, resumes = load_profile(), load_resumes()
         added = on_page = failed = 0  # на странице вакансии отклик тоже проверяется — второй слой
         for i, it in enumerate(new, 1):
             self._check()
@@ -164,12 +157,10 @@ class Worker:
             v["description"] = full[:4000]
             if v["letter_hint"]:
                 db.log(f"  ✉ {v.get('title')}: требование к письму — {v['letter_hint'][:120]}", "warn")
-            v["salary_from_net"], v["salary_to_net"] = scoring.parse_salary(v.get("salary_text"))
-            v.update({"search_query": it["query"], "collected_at": time.time(), "status": "new", "title": v["title"] or it["title"]})
-            v.update(scoring.rule_score(v, profile, resumes))
-            v["final_score"] = scoring.final_score(v, profile)
-            # Анкету берём сразу (кроме отсеянных правилами), чтобы выгрузка для нейронки была с вопросами
-            if s.get("collect_questions", True) and v.get("has_tests") is not False and not v.get("skip_reason"):
+            v["salary_from_net"], v["salary_to_net"] = parse_salary(v.get("salary_text"))
+            v.update({"search_query": it["query"], "collected_at": time.time(), "title": v["title"] or it["title"]})
+            # Анкету берём сразу, чтобы видеть простые вакансии и выгружать вопросы для нейронки
+            if v.get("has_tests") is not False:
                 self.browser.wait(delay)
                 while True:
                     try:
@@ -180,14 +171,16 @@ class Worker:
                         self.browser.ensure_hh()
                 if qst == "responded":
                     v["status"] = "responded_before"
-                v["questions"], v["questions_status"] = qs_ or None, qst
+                v["questions"], v["questions_status"] = _from_bank(qs_) or None, qst
+            if v.get("status") != "responded_before":
+                v["status"], v["apply_note"] = exchange.readiness(v)
             db.upsert_vacancy(v)
             if v.get("status") == "responded_before":
                 on_page += 1
             else:
                 added += 1
             self.browser.wait(delay)
-        db.log(f"Сбор закончен: в «Вакансии» +{added}; оказались с откликом (видно на странице вакансии) {on_page}"
+        db.log(f"Сбор закончен: во «Все вакансии» +{added}; оказались с откликом (видно на странице вакансии) {on_page}"
                + (f"; не загрузились {failed}" if failed else ""), "success")
         if on_page and not responded:
             # На карточках выдачи пометки не нашлось, а на страницах вакансий отклик есть — hh поменял разметку карточек
@@ -325,118 +318,9 @@ class Worker:
         self.browser.goto(chat_url)
         db.log(f"Чаты разобраны: закрыто {len(to_close)}, оставлено тебе {len(keep)}", "success")
 
-    def job_check_responded(self, ids=None):
-        """Фоном смотрит страницы вакансий: был ли уже отклик («Вы откликнулись», «Резюме доставлено»,
-        резюме в списке откликнувшихся). Кнопку «Откликнуться» не нажимает. Без ids — вакансии с пометкой «проверить…»."""
-        rows = [db.get_vacancy(i) for i in ids] if ids else \
-            [v for v in db.list_vacancies(["new", "shortlist", "failed", "needs_answers", "ready"])
-             if (v.get("apply_note") or "").startswith("проверить")]
-        rows = [v for v in rows if v]
-        if not rows:
-            db.log("Проверять нечего: нет вакансий с пометкой «проверить…» (или выдели нужные)", "warn")
-            return
-        delay = load_profile()["search"].get("step_delay_ms", 1500) / 1000
-        self.browser.ensure_hh()
-        db.log(f"Проверяю отклики: {len(rows)} вакансий (страницы смотрю фоном, ничего не отправляю)", "step")
-        was, wasnt, errors = 0, 0, 0
-        for n, v in enumerate(rows, 1):
-            self._check()
-            self.progress = f"Проверка откликов: {n} из {len(rows)} — {(v.get('title') or '')[:60]}"
-            r = self.browser.call("([id, u]) => HHCollect.vacancy(id, u)", [v["id"], v["url"]])
-            while r.get("captcha"):
-                self.captcha_pause(v["url"])
-                self.browser.ensure_hh()
-                r = self.browser.call("([id, u]) => HHCollect.vacancy(id, u)", [v["id"], v["url"]])
-            if r.get("responded"):
-                db.update_vacancy(v["id"], status="responded_before", apply_note="проверено: отклик уже был")
-                db.log(f"  ✓ {v['title']} — {v.get('company')}: отклик уже был → «Откликнулись»", "success")
-                was += 1
-            elif r.get("data"):
-                db.update_vacancy(v["id"], apply_note=None)  # отклика нет — обычная вакансия
-                wasnt += 1
-            else:
-                db.log(f"  {v['title']}: не удалось проверить ({r.get('error')}) — пометку оставляю", "warn")
-                errors += 1
-            self.browser.wait(delay)
-        db.log(f"Проверка откликов закончена: отклик уже был {was} (перенесены в «Откликнулись»), отклика нет {wasnt}"
-               + (f", не удалось проверить {errors}" if errors else ""), "success")
-
-    def job_rescore(self):
-        profile, resumes = load_profile(), load_resumes()
-        rows = db.list_vacancies()
-        for v in rows:
-            if v.get("title") is None:
-                continue
-            v["salary_from_net"], v["salary_to_net"] = scoring.parse_salary(v.get("salary_text"))
-            upd = scoring.rule_score(v, profile, resumes)
-            v.update(upd)
-            db.update_vacancy(v["id"], salary_from_net=v["salary_from_net"], salary_to_net=v["salary_to_net"],
-                              final_score=scoring.final_score(v, profile), **upd)
-        db.log(f"Пересчитано по правилам: {len(rows)}", "success")
-
-    def job_llm_score(self, ids=None, force=False):
-        profile, resumes = load_profile(), load_resumes()
-        rows = [db.get_vacancy(i) for i in ids] if ids else db.list_vacancies(["new", "shortlist"])
-        rows = [v for v in rows if v and not v.get("skip_reason") and (force or v.get("llm_score") is None)]
-        rows = rows[: profile["llm"].get("score_top_n", 60)]
-        bs = profile["llm"].get("batch_size", 8)
-        for i in range(0, len(rows), bs):
-            self._check()
-            batch = rows[i:i + bs]
-            self.progress = f"Нейронка: оцениваю {i + len(batch)} из {len(rows)}"
-            text = llm.chat(profile, llm.SCORE_SYSTEM, llm.score_prompt(profile, resumes, batch))
-            self.apply_scores(text, profile)
-        db.log(f"Нейронка оценила {len(rows)} вакансий", "success")
-
-    @staticmethod
-    def apply_scores(text: str, profile=None) -> int:
-        profile = profile or load_profile()
-        data = llm.extract_json(text)
-        results = data.get("results", data) if isinstance(data, dict) else data
-        n = 0
-        for r in results:
-            v = db.get_vacancy(str(r.get("id", "")))
-            if not v:
-                continue  # выдуманные id отбрасываем
-            v["llm_score"] = max(0, min(100, int(float(r.get("score", 0)))))
-            db.update_vacancy(v["id"], llm_score=v["llm_score"], llm_verdict=r.get("verdict"), llm_summary=r.get("summary"),
-                              llm_pros=r.get("pros") or [], llm_cons=r.get("cons") or [],
-                              resume_best=r.get("resume") or v.get("resume_best"),
-                              final_score=scoring.final_score(v, profile))
-            n += 1
-        return n
-
-    # ---------------- анкеты ----------------
-    def job_prepare(self, ids):
-        """Собрать анкеты и заполнить ответы: банк ответов → нейронка. Письмо — шаблон или нейронка."""
-        profile, resumes = load_profile(), load_resumes()
-        self.browser.ensure_hh()
-        for n, vid in enumerate(ids, 1):
-            self._check()
-            v = db.get_vacancy(vid)
-            if not v:
-                continue
-            self.progress = f"Анкеты: {n} из {len(ids)} — {(v.get('title') or '')[:70]}"
-            questions = v.get("questions")
-            if not questions:
-                questions, status = self._fetch_questions(v, live=True)
-                if status == "responded":
-                    db.update_vacancy(vid, status="responded_before")
-                    continue
-                db.update_vacancy(vid, questions=questions, questions_status=status)
-            questions = self._fill_answers(profile, resumes, v, questions or [])
-            letter = own_letter(v.get("letter") or self._make_letter(profile, v))  # шаблон не копируем
-            missing = [q for q in questions if _empty(q.get("answer")) and q.get("type") != "unknown"]
-            db.update_vacancy(vid, questions=questions, letter=letter,
-                              status="needs_answers" if missing else "ready",
-                              apply_note=f"без ответа: {len(missing)}" if missing else None)
-            db.log(f"{v['title']}: вопросов {len(questions)}, без ответа {len(missing)}",
-                   "warn" if missing else "success")
-            self.browser.wait(profile["search"].get("step_delay_ms", 1500) / 1000)
-
-    def _fetch_questions(self, v, live: bool = False):
+    def _fetch_questions(self, v):
         """Анкета фоновым fetch страницы отклика (ничего не открывает и не отправляет).
-        live=True (только по кнопке «Подготовить анкеты») — если в HTML анкеты нет, читаем её с открытой вкладки."""
+        Если в HTML анкеты не видно — она соберётся при отклике."""
         r = self.browser.call("id => HHCollect.questions(id)", v["id"])
         if r.get("responded"):
             return [], "responded"
@@ -444,82 +328,35 @@ class Worker:
             raise RuntimeError("Капча — пройди её в окне браузера")
         if r.get("status") == "collected" or v.get("has_tests") is False:
             return r.get("questions") or [], r.get("status") or "none"
-        if not live:
-            # Как в hh-vacinfo: анкета есть, но в HTML её не видно — соберётся при отклике (жёлтый ❗)
-            return [], "not_found" if v.get("has_tests") else "none"
-        # В HTML анкеты не видно — открываем страницу отклика во второй вкладке и читаем отрисованную форму
-        tab = self.browser.new_tab()
-        try:
-            self.browser.goto(f"https://{self.browser.host}/applicant/vacancy_response?vacancyId={v['id']}", tab)
-            tab.wait_for_timeout(3500)
-            r = self.browser.call("() => HHCollect.liveQuestions()", page=tab)
-        finally:
-            tab.close()
-        if r.get("responded"):
-            return [], "responded"
-        return r.get("questions") or [], r.get("status", "none")
-
-    def _fill_answers(self, profile, resumes, v, questions):
-        todo = []
-        for q in questions:
-            if not _empty(q.get("answer")):
-                continue
-            saved = db.bank_get(q["question"], q.get("type", ""), q.get("options"))
-            if saved is not None:
-                q["answer"], q["answer_source"] = saved, "банк"
-            else:
-                todo.append(q)
-        if todo:
-            resume = resumes.get(v.get("resume_best") or "", "") or next(iter(resumes.values()), "")
-            try:
-                text = llm.chat(profile, llm.ANSWER_SYSTEM, llm.answers_prompt(profile, resume, v, todo))
-                for a in (llm.extract_json(text).get("answers") or []):
-                    i = int(a.get("index", -1))
-                    if 0 <= i < len(todo) and not _empty(a.get("answer")):
-                        todo[i]["answer"], todo[i]["answer_source"] = a["answer"], "нейронка"
-            except llm.LLMError as e:
-                if str(e) != "manual":
-                    db.log(f"Нейронка не ответила на анкету «{v['title']}»: {e}", "warn")
-        return questions
-
-    def _make_letter(self, profile, v):
-        template = load_letter()
-        if profile["apply"].get("letter_mode") != "llm":
-            return template
-        try:
-            return llm.chat(profile, llm.LETTER_SYSTEM, llm.letter_prompt(template, v), temperature=0.5).strip()
-        except llm.LLMError:
-            return template
+        return [], "not_found" if v.get("has_tests") else "none"
 
     # ---------------- отклик ----------------
-    def job_apply(self, ids, mode=None):
-        profile = load_profile()
-        ap = profile["apply"]
-        self.apply_mode = mode or ap.get("mode", "auto")
+    def job_apply(self, ids, mode=None, quick=False):
+        """Отклики по списку. quick=True — «Простые»: быстрый отклик (без формы) жмём сами и в режиме «автоматически»."""
+        ap = {**load_profile()["apply"]}
+        if quick:
+            ap["quick_in_auto"] = True
+        self.apply_mode = mode if mode in MODE_RU else ap.get("mode", "confirm")
         db.log(f"Отклики: {len(ids)} шт., режим «{MODE_RU.get(self.apply_mode, self.apply_mode)}» "
                "(режим можно менять на ходу)", "step")
         self.browser.ensure_hh()
         for n, vid in enumerate(ids, 1):
             self._check()
             mode = self.apply_mode  # берём актуальный режим перед каждой вакансией
-            if mode != "dry" and db.applied_today() >= ap.get("daily_limit", 100):
+            if db.applied_today() >= ap.get("daily_limit", 100):
                 db.log("Дневной лимит откликов исчерпан", "warn")
                 return
             v = db.get_vacancy(vid)
-            if not v or v["status"] in ("applied", "responded_before"):
+            if not v or v["status"] in db.SENT_STATUSES:
                 continue
             self.progress = f"Отклик {n} из {len(ids)} — {(v.get('title') or '')[:60]} ({(v.get('company') or '')[:40]})"
             db.log(f"Отклик: {v['title']} — {v['company']}", "step")
-            if v.get("letter_hint"):
-                letter = v.get("letter") or load_letter()
-                lost = exchange.letter_problems(v["letter_hint"], letter)
-                if lost or letter.strip() == load_letter().strip():
-                    # Без кодового слова отклик отсеют — не тратим его, возвращаем на доработку письма
-                    note = "✉ письмо не выполняет требование работодателя" + (
-                        f": нет {', '.join('«' + t + '»' for t in lost)}" if lost else "")
-                    db.update_vacancy(vid, status="needs_answers", apply_note=note)
-                    db.log(f"  Пропущено: {note}. Требование: {v['letter_hint'][:200]}", "warn")
-                    continue
+            status, note = exchange.readiness(v)
+            if status != "ready":
+                # Без ответов или без кодового слова отклик не уйдёт / его отсеют — сначала дозаполнить
+                db.update_vacancy(vid, status=status, apply_note=note)
+                db.log(f"  Пропущено: {note}", "warn")
+                continue
             result = self._apply_one(v, mode, ap)
             for _ in range(3):  # капча — ждём, пока пройдёшь, и повторяем эту же вакансию
                 if result.get("status") != "captcha":
@@ -537,16 +374,13 @@ class Worker:
             elif st == "needs_answers":
                 merged = _merge_questions(v.get("questions") or [], result.get("newQuestions") or [])
                 db.update_vacancy(vid, status="needs_answers", questions=merged, questions_status="collected", apply_note=reason)
-                db.log(f"  Новые вопросы на странице — дозаполни во вкладке «Отклики»: {reason}", "warn")
+                db.log(f"  Новые вопросы на странице — ответь на них в карточке вакансии: {reason}", "warn")
             elif st == "captcha":
                 db.log("  Капча повторяется — останавливаюсь. Пройди её в браузере и запусти отклики снова", "error")
                 return
             elif st == "quick_skip":
                 db.update_vacancy(vid, apply_note=reason)
                 db.log(f"  ⏭ {reason}", "warn")
-            elif st == "dry":
-                db.update_vacancy(vid, apply_note=reason)
-                db.log(f"  {reason}")
             elif st == "skipped":
                 db.update_vacancy(vid, apply_note="пропущено тобой")
                 db.log("  Пропущено")
@@ -580,10 +414,10 @@ class Worker:
             clicked = True
             page.wait_for_load_state("domcontentloaded")
             page.wait_for_timeout(1500)
-        if clicked and result.get("status") == "responded_before" and mode != "dry":
+        if clicked and result.get("status") == "responded_before":
             # «Резюме доставлено» увидели уже после перезагрузки — это НАШ быстрый отклик, а не старый
             result = {**result, "status": "sent", "reason": "Быстрый отклик (резюме доставлено)"}
-        elif result.get("status") == "responded_before" and mode != "dry" and v.get("status") not in ("responded_before", "applied"):
+        elif result.get("status") == "responded_before" and v.get("status") not in db.SENT_STATUSES:
             # При сборе отклика не было, а теперь есть: hh отправил резюме сразу при открытии страницы отклика
             result = {**result, "status": "sent",
                       "reason": "Быстрый отклик: hh отправил резюме сразу" + result.get("reason", "").replace("Отклик есть", "")}
@@ -694,37 +528,6 @@ class Worker:
         finally:
             self.waiting_confirm = None
 
-    def job_letter_after(self, ids):
-        """«✉ Дослать письмо» к уже отправленным откликам: открыть вакансию, вставить письмо — отправляешь ты."""
-        self.browser.ensure_hh()
-        timeout = load_profile()["apply"].get("confirm_timeout_s", 600)
-        rows = [v for v in (db.get_vacancy(i) for i in ids) if v]
-        db.log(f"Дослать письмо: {len(rows)} вакансий (письмо вставлю, «Отправить» жмёшь ты)", "step")
-        for n, v in enumerate(rows, 1):
-            self._check()
-            self.progress = f"Дослать письмо: {n} из {len(rows)} — {(v.get('title') or '')[:60]}"
-            self.browser.goto(v["url"])
-            self.browser.page.wait_for_timeout(1500)
-            if self.browser.call("() => HHCommon.isCaptchaDetected()"):
-                self.captcha_pause(v["url"])
-            letter = v.get("letter") or load_letter()
-            res = None
-            if self.apply_mode == "auto":  # в автоматическом режиме письмо отправляем сами
-                try:
-                    self.browser.page.wait_for_timeout(1500)
-                    ok = self.browser.call("l => { HHCommon.PROFILE.coverLetter = l; return HHCommon.attachLetterAfterResponse(document); }", letter)
-                    res = "письмо отправлено" if ok else None
-                except PWError:
-                    pass
-                if not res:
-                    self._save_snapshot(v, self.browser.call("() => HHApply.letterSnapshot()"))
-            if not res:
-                res = self._letter_step(v, letter, timeout)
-            note =(v.get("apply_note") or "").replace("Быстрый отклик без письма", "Быстрый отклик").strip(" ·")
-            db.update_vacancy(v["id"], apply_note=f"{note} · {res}" if note else res)
-            db.log(f"  {v['title']}: {res}", "success" if res == "письмо отправлено" else "warn")
-            self.browser.wait(1)
-
     def _wait_user_submit(self, v, timeout):
         """Режим confirm: всё заполнено, ждём, пока ты сам нажмёшь «Откликнуться» в браузере."""
         self.waiting_confirm = v["id"]
@@ -768,17 +571,6 @@ class Worker:
             if not _empty(q.get("answer")):
                 db.bank_put(q["question"], q.get("type", ""), q.get("options"), q["answer"], q.get("answer_source", "отклик"))
 
-    def job_import_resumes(self):
-        self.browser.ensure_hh()
-        r = self.browser.call("() => HHCollect.resumes()")
-        items = r.get("items") or []
-        for it in items:
-            path = save_resume("hh-" + it["title"], it["text"])
-            db.log(f"Резюме сохранено: {path.name} ({len(it['text'])} символов)", "success")
-        if not items:
-            db.log("Резюме не нашлись — войди в hh или вставь текст в config/resumes/*.md вручную", "warn")
-
-
 def _with_page(url: str, page: int) -> str:
     parts = urlsplit(url)
     q = {k: v for k, v in parse_qs(parts.query, keep_blank_values=True).items() if k not in ("page", "search_session_id")}
@@ -790,6 +582,34 @@ def _with_page(url: str, page: int) -> str:
 
 def _empty(a) -> bool:
     return a in ("", None, []) or (isinstance(a, dict) and not str(a.get("text", "")).strip())
+
+
+def _from_bank(questions):
+    """Подставляет ответы, которые ты уже давал на такие же вопросы."""
+    for q in questions or []:
+        if _empty(q.get("answer")):
+            saved = db.bank_get(q["question"], q.get("type", ""), q.get("options"))
+            if saved is not None:
+                q["answer"], q["answer_source"] = saved, "банк"
+    return questions
+
+
+def parse_salary(text: str):
+    """'от 150 000 до 200 000 ₽ за месяц, до вычета налогов' -> (130500, 174000) на руки. Не рубли -> (None, None)."""
+    if not text:
+        return None, None
+    t = text.replace("\u202f", " ").replace("\xa0", " ").lower()
+    if "₽" not in t and "руб" not in t or "в час" in t or "за смену" in t:
+        return None, None
+    k = NDFL if "до вычета" in t else 1.0
+    num = lambda m: int(m.group(1).replace(" ", "")) if m else None
+    lo, hi = num(re.search(r"от\s*(\d[\d ]*\d)", t)), num(re.search(r"до\s*(\d[\d ]*\d)", t))
+    if lo is None and hi is None:
+        nums = re.findall(r"\d[\d ]{2,}\d", t)
+        if not nums:
+            return None, None
+        lo = hi = int(nums[0].replace(" ", ""))
+    return (int(lo * k) if lo else None), (int(hi * k) if hi else None)
 
 
 def _merge_questions(old, new):

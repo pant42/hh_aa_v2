@@ -1,141 +1,194 @@
-// Дашборд HH AutoApply v2 — без сборки, чистый JS
+// Дашборд HH AutoApply v2 — без сборки, чистый JS.
+// Флоу: «Все вакансии» (сбор) → «Топ вакансий» (подборка, ответы, отклик) → «Простые» (автоотклик) → «Чаты».
 const $ = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const store = {
+  get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* без localStorage */ } },
+};
 const api = async (path, body) => {
   const r = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
   const d = await r.json();
   if (r.status === 404 && path.startsWith('/api/')) {
-    // Страница уже новая (файлы берутся с диска), а запущенный сервер — старый и такой команды не знает
-    alert('Дашборд обновился, а сервер запущен старый.\nЗакрой чёрное окно start.bat и запусти start.bat заново.');
+    // Страница новая (файлы берутся с диска), а сервер запущен старый
+    alert('Дашборд обновился, а сервер запущен старый.\nЗакрой окно start.bat и запусти start.bat заново.');
     throw new Error(d.error);
   }
   if (!r.ok) { alert(d.error || 'Ошибка'); throw new Error(d.error); }
   return d;
 };
+// 1 вакансия, 2 вакансии, 5 вакансий
+const plural = (n, one, few, many) => `${n} ${n % 10 === 1 && n % 100 !== 11 ? one : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? few : many}`;
+const vacN = (n, adj = '') => plural(n, adj ? `${adj}ую вакансию` : 'вакансию', adj ? `${adj}ые вакансии` : 'вакансии', adj ? `${adj}ых вакансий` : 'вакансий');
+const copyText = async t => { try { await navigator.clipboard.writeText(t); return true; } catch (e) { return false; } };
 
-const TABS = {
-  pick: ['new', 'shortlist'],
-  short: ['ready', 'needs_answers', 'failed'],
-  done: ['applied', 'responded_before'],
-  hidden: ['hidden'],
-};
-const STATUS_RU = { new: 'новая', shortlist: 'новая', ready: 'готова к отклику', needs_answers: 'нужны ответы',
-  failed: 'ошибка', applied: '✓ откликнулись', responded_before: '✓ откликались раньше', hidden: 'скрыта' };
-// После отклика вакансия уходит во вкладку «Откликнулись» и показывается приглушённой (серой)
-const isDone = r => r.status === 'applied' || r.status === 'responded_before';
-const TASK_RU = { collect: 'сбор', open_browser: 'открываю браузер', apply: 'отклики', prepare: 'анкеты', chats: 'чаты', check_responded: 'проверка откликов', letter_after: 'досылка писем' };
+const TASK_RU = { collect: 'сбор', open_browser: 'браузер', apply: 'отклики', chats: 'чаты' };
+const GROUPS = [
+  ['top', 'Идеально подходят', 'стек, уровень и задачи совпадают с резюме'],
+  ['medium', 'Подходят средне', '1–2 расхождения'],
+  ['stretch', 'Мало подходят, но похожи на мою специфику', 'требования завышены, но откликнуться можно'],
+];
 
-let tab = 'pick', rows = [], selected = new Set(), open = new Set(), details = {}, logAfter = 0;
+let tab = 'all', rows = [], picks = null, chats = [], letterTemplate = '', logAfter = 0;
+const open = new Set();      // раскрытые карточки
+const details = {};          // полные данные вакансий (анкета, описание)
+const chosen = new Set();    // выбор во вкладке «Простые»
+const flash = {};
+let restOpen = false;         // раскрыта ли группа «Не вошли в топ»            // «Сохранено» под формой карточки — переживает перерисовку
 
-// ---------------- загрузка ----------------
-async function loadRows() {
-  rows = await api('/api/vacancies');
-  rows.sort((a, b) => (b.collected_at || 0) - (a.collected_at || 0)); // свежесобранные сверху
-  render();
-}
+// ---------------- данные ----------------
+const byId = id => rows.find(r => r.id === id);
+const isApplied = r => r && r.status === 'applied';
+const pickOf = id => { for (const [g] of GROUPS) { const it = (picks?.[g] || []).find(x => x.id === id); if (it) return it; } return null; };
+const activePicks = () => GROUPS.flatMap(([g]) => (picks?.[g] || []).filter(it => !it.struck));
+// «Простые»: без анкеты и требования к письму, ещё без отклика и не из «Топ вакансий» (там свой шаг)
+const simpleRows = () => rows.filter(r => r.simple && !isApplied(r) && !pickOf(r.id));
 
+async function loadRows() { rows = await api('/api/vacancies'); render(); }
+async function loadTop() { picks = await api('/api/top'); render(); }
+async function loadChats() { chats = await api('/api/chats'); render(); }
+const loadAll = () => Promise.all([loadRows(), loadTop(), loadChats()]);
+
+// ---------------- состояние и журнал ----------------
 async function poll() {
   try {
     const s = await api('/api/state?after=' + logAfter);
-    const busy = s.task ? `<b>${esc(TASK_RU[s.task] || s.task)}</b>` : 'свободен';
-    // Узкая красная строка с тем, что происходит; при капче её заменяет большой баннер
     $('#busy').classList.toggle('idle', !s.task);
     $('#busyText').textContent = !s.task ? 'свободен'
-      : s.captcha ? '⛔ пауза: капча — пройди её в браузере'
-      : (s.progress || `${TASK_RU[s.task] || s.task}…`);
-    $('#status').innerHTML = `${busy} · браузер: ${s.browser_open ? 'открыт' : 'закрыт'} · отправлено сегодня: <b>${s.applied_today}</b>`;
+      : s.captcha ? 'пауза: пройди капчу в браузере' : (s.progress || `${TASK_RU[s.task] || s.task}…`);
+    $('#status').innerHTML = `браузер: ${s.browser_open ? 'открыт' : 'закрыт'} · откликов сегодня: <b>${s.applied_today}</b>`;
     $('#confirm').hidden = !s.waiting_confirm;
     if (s.confirm_hint) $('#confirmText').textContent = s.confirm_hint;
     $('#captcha').hidden = !s.captcha;
-    document.title = s.captcha ? '⛔ КАПЧА — hh AutoApply' : 'hh AutoApply';
-    // Режим из profile.toml — только если ты его ещё не выбирал (выбранный запоминается в этом браузере)
-    if (!$('#applyMode').dataset.touched && !savedMode() && s.apply_mode) showMode(s.apply_mode);
+    document.title = s.captcha ? 'КАПЧА — hh AutoApply' : 'hh AutoApply';
+    if (!poll.modeSet) { $('#applyMode').value = store.get('applyMode') || s.apply_mode || 'confirm'; poll.modeSet = true; }
+    $('#collectBtn').disabled = $('#clearBtn').disabled = !!s.task;
     if (s.log.length) {
-      // Новое — сверху. Если ты прокрутил журнал вниз и читаешь старое, видимое место не сдвигается
-      const box = $('#log');
-      const atTop = box.scrollTop < 20;
-      const h0 = box.scrollHeight;
-      for (const l of s.log) {  // приходят по возрастанию — каждое следующее встаёт выше предыдущего
+      const box = $('#log'), atTop = box.scrollTop < 20, h0 = box.scrollHeight;
+      for (const l of s.log) {  // приходят по возрастанию — новое встаёт сверху
         logAfter = l.id;
         const t = new Date(l.ts * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
-        box.insertAdjacentHTML('afterbegin', `<div class="l-${l.level}"><time>${t}</time>${esc(l.msg)}</div>`);
+        box.insertAdjacentHTML('afterbegin', `<div class="l-${esc(l.level)}"><time>${t}</time>${esc(l.msg)}</div>`);
       }
-      if (atTop) box.scrollTop = 0;
-      else box.scrollTop += box.scrollHeight - h0;
+      box.scrollTop = atTop ? 0 : box.scrollTop + box.scrollHeight - h0;
     }
+    // Пока идёт работа — обновляем список раз в 5 с и сразу по окончании
     const wasBusy = poll.busy;
     poll.busy = !!s.task;
-    // Пока идёт работа — обновляем список раз в 5 сек, и сразу по окончании
     if ((poll.busy && Date.now() - (poll.last || 0) > 5000) || (wasBusy && !poll.busy)) {
       poll.last = Date.now();
-      loadRows();
-      loadChats();
-      loadAI();
+      loadAll();
     }
   } catch (e) { /* сервер перезапускается */ }
   setTimeout(poll, 1500);
 }
 
-// ---------------- рендер ----------------
-function visibleRows() {
-  const q = $('#q').value.trim().toLowerCase();
-  const onlyQ = $('#onlyQ').checked;
-  const onlyMail = $('#onlyMail').checked;
-  return rows.filter(r => (TABS[tab] || []).includes(r.status))
-    .filter(r => !onlyQ || r.q_count || r.has_tests)
-    .filter(r => !onlyMail || r.letter_hint)
-    .filter(r => !q || [r.title, r.company, ...(r.skills || [])].join(' ').toLowerCase().includes(q))
-    // «Отклики»: по оценке нейронки/агента (ранжирование под резюме), затем по итоговому баллу
-    .sort((a, b) => tab === 'short' ? ((b.llm_score ?? -1) - (a.llm_score ?? -1)) || ((b.final_score ?? 0) - (a.final_score ?? 0)) : 0);
-}
-
+// ---------------- отрисовка ----------------
 function render() {
-  for (const t of Object.keys(TABS)) $('#c-' + t).textContent = rows.filter(r => TABS[t].includes(r.status)).length || '';
-  const isChats = tab === 'chats', isAI = tab === 'ai';
-  $('#chatbar').hidden = !isChats;
-  $('#aibar').hidden = !isAI;
-  document.querySelector('.filters').hidden = isChats || isAI;
-  $('#selbar').hidden = isChats || isAI;
-  if (isChats) return renderChats();
-  if (isAI) return renderAI();
-  const list = visibleRows();
-  selected = new Set([...selected].filter(id => list.some(r => r.id === id)));
-  updateSel(list.length);
-  if (!list.length) {
-    $('#list').innerHTML = `<div class="empty">${tab === 'pick' ? 'Пусто. Шаг 1: «Браузер / вход», войди в hh. Шаг 2: вставь ссылку поиска и нажми «Собрать».' : 'Пусто'}</div>`;
-    return;
+  const simple = simpleRows();
+  $('#c-all').textContent = rows.length || '';
+  $('#c-top').textContent = activePicks().length || '';
+  $('#c-simple').textContent = simple.length || '';
+  $('#c-chats').textContent = chats.filter(c => c.unread && ['invite', 'question', 'unknown'].includes(c.kind)).length || '';
+  $$('.tab').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+  $$('.bar').forEach(b => { b.hidden = b.dataset.bar !== tab; });
+  for (const id of [...chosen]) if (!simple.some(r => r.id === id)) chosen.delete(id);
+  $('#simpleCount').textContent = `Выбрано: ${chosen.size} из ${simple.length}`;
+  $('#simpleApply').disabled = !chosen.size;
+
+  // Карточки, в которых ты сейчас что-то вводишь, не перерисовываем — иначе пропадёт набранное
+  const keep = new Map($$('#list .vac[data-dirty]').map(el => [el.dataset.id, el]));
+  const y = window.scrollY;
+  $('#list').innerHTML = tab === 'all' ? renderAll() : tab === 'top' ? renderTop() : tab === 'simple' ? renderSimple(simple) : renderChats();
+  for (const [id, el] of keep) {
+    const now = $(`#list .vac[data-id="${CSS.escape(id)}"]`);
+    if (now) now.replaceWith(el);
   }
-  // Полная перерисовка (обновление списка во время сбора и т.п.) — экран не должен сползать:
-  //  - начало списка на экране (ты вверху) — прокрутку не трогаем: новые вакансии просто появляются сверху;
-  //  - ты прокрутил вниз и читаешь — держим на месте карточку, которая была первой под шапкой.
-  const y0 = window.scrollY;
-  const headerBottom = document.querySelector('.top').getBoundingClientRect().bottom;
-  const listTopVisible = $('#list').getBoundingClientRect().top >= headerBottom - 1;
-  const anchor = listTopVisible ? null
-    : [...document.querySelectorAll('#list .vac')].find(el => el.getBoundingClientRect().bottom > headerBottom);
-  const anchorId = anchor?.dataset.id, anchorTop = anchor?.getBoundingClientRect().top;
-  $('#list').innerHTML = list.map(rowHTML).join('');
-  const same = anchorId && document.querySelector(`#list .vac[data-id="${CSS.escape(anchorId)}"]`);
-  if (same) window.scrollBy(0, same.getBoundingClientRect().top - anchorTop);
-  else window.scrollTo(0, y0);
+  $$('#list .vac-body').forEach(b => updateForm(b.closest('.vac')));
+  window.scrollTo(0, y);
 }
 
-function rowHTML(r) {
+const empty = text => `<div class="empty">${text}</div>`;
+
+// Фильтры рядом с поиском: id выпадающего списка -> {значение: условие}
+const hasQuiz = r => !!(r.q_count || r.has_tests);
+const FILTERS = {
+  kind: { plain: r => !hasQuiz(r) && !r.letter_hint, quiz: hasQuiz, mail: r => !!r.letter_hint },
+  salary: { yes: r => !!r.salary_text, no: r => !r.salary_text },
+  place: { remote: r => /удал/i.test(r.work_format || ''), office: r => /на месте/i.test(r.work_format || ''), hybrid: r => /гибрид/i.test(r.work_format || ''), none: r => !r.work_format },
+};
+const passFilters = r => Object.entries(FILTERS).every(([id, f]) => !f[$('#' + id).value] || f[$('#' + id).value](r));
+function renderAll() {
+  const q = $('#q').value.trim().toLowerCase();
+  const list = rows.filter(r => passFilters(r) && (!q || [r.title, r.company, ...(r.skills || [])].join(' ').toLowerCase().includes(q)));
+  if (!rows.length) return empty('Пусто. Нажми «Браузер и вход» и войди в hh, затем вставь ссылку поиска и нажми «Собрать вакансии».');
+  return list.map(r => cardHTML(r)).join('') || empty('Ничего не найдено');
+}
+
+function renderTop() {
+  const p = picks;
+  if (!rows.length) return empty('Сначала собери вакансии.');
+  if (!p || p.error || !GROUPS.some(([g]) => (p[g] || []).length)) {
+    return empty(`${p?.error ? esc(p.error) + '<br><br>' : ''}Подборки пока нет.<br><br>
+      «Скачать для подборки» → отправь файл и промпт в чат нейронки → «Загрузить подборку».<br>
+      Или попроси ИИ-агента с доступом к папке приложения сделать подборку по <code>AGENT.md</code>.`);
+  }
+  let html = p.summary ? `<div class="summary"><b>Вывод нейронки</b>${p.by ? ` <span class="hint">· ${esc(p.by)} · ${esc(p.generated_at || '')}</span>` : ''}<p>${esc(p.summary)}</p></div>` : '';
+  for (const [g, title, hint] of GROUPS) {
+    const items = (p[g] || []).filter(it => byId(it.id));
+    if (!items.length) continue;
+    const struck = items.filter(it => it.struck).length;
+    html += `<section class="group"><h3>${esc(title)} <span class="hint">${items.length}${struck ? ` · вычеркнуто ${struck}` : ''} · ${esc(hint)}</span></h3>
+      ${items.map((it, i) => cardHTML(byId(it.id), { pick: it, rank: i + 1 })).join('')}</section>`;
+  }
+  // Четвёртая группа: всё, что нейронка не взяла в топ (без отклика). Свёрнута, чтобы не мешать подборке
+  const rest = rows.filter(r => !isApplied(r) && !pickOf(r.id));
+  if (rest.length) {
+    html += `<details class="group rest" ${restOpen ? 'open' : ''}><summary><h3>Не вошли в топ <span class="hint">${rest.length} · не подходят по резюме или условиям</span></h3></summary>
+      ${rest.map(r => cardHTML(r)).join('')}</details>`;
+  }
+  return html;
+}
+
+function renderSimple(list) {
+  if (!list.length) return empty('Простых вакансий нет. Простая — без анкеты и без требования к письму, ещё без отклика и не из «Топ вакансий».');
+  return list.map(r => cardHTML(r, { select: true })).join('');
+}
+
+// Значки перед названием: что нужно для отклика (анкета / письмо) и статус. «Готова», простая и «нужны ответы» — без значка:
+// анкета или ✉ сами говорят, что надо заполнить
+// Подсказка по наведению — CSS-попап из data-tip
+const ico = (cls, sym, tip) => `<span class="ico ${cls}" data-tip="${esc(tip)}">${sym}</span>`;
+const STATUS_ICO = {
+  failed: ['✕', 'Ошибка отклика: подробности под названием, можно попробовать снова'],
+  applied: ['➜', 'Откликнулись: отклик отправлен, анкету можно посмотреть в карточке'],
+};
+function iconsHTML(r) {
+  const out = [];
+  if (r.q_count) out.push(ico('t-quiz', '✎', `Анкета: ${plural(r.q_count, 'вопрос', 'вопроса', 'вопросов')} перед откликом`));
+  else if (r.has_tests) out.push(ico('t-quiz', '✎', 'Анкета: есть, вопросы соберутся при отклике'));
+  if (r.letter_hint) out.push(ico('t-mail', '✉', 'Требование к письму: ' + (r.letter_hint.length > 220 ? r.letter_hint.slice(0, 220) + '…' : r.letter_hint)));
+  const st = STATUS_ICO[r.status];
+  if (st) out.push(ico('s-' + r.status, st[0], st[1]));
+  return `<span class="icons">${out.join('')}</span>`;
+}
+
+function cardHTML(r, { pick = null, rank = 0, select = false } = {}) {
   const sub = [r.company, r.salary_text || 'ЗП не указана', r.experience, r.work_format, r.area].filter(Boolean).map(esc).join(' · ');
-  const st = tab !== 'pick' && !(tab === 'ai' && ['new', 'shortlist'].includes(r.status))
-    ? `<span class="badge ${esc(r.status)}">${esc(STATUS_RU[r.status] || r.status)}</span>` : '';
-  // ❗ — у работодателя есть вопросы перед откликом
-  const q = r.q_count ? `<span class="badge q" title="Перед откликом надо ответить на вопросы">❗ анкета: ${r.q_count} вопр.</span>`
-    : (r.has_tests ? '<span class="badge q pending" title="Анкета есть, но заранее собрать не удалось: соберётся при отклике">❗ анкета</span>' : '');
-  // ✉ — работодатель требует что-то конкретное в сопроводительном письме (кодовое слово, первую строку…)
-  const mail = r.letter_hint ? `<span class="badge mail" title="${esc(r.letter_hint)}">✉ требование к письму</span>` : '';
-  const note = [r.llm_summary, r.apply_note].filter(Boolean).map(esc).join(' · ');
-  const when = r.collected_at ? new Date(r.collected_at * 1000).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
-  return `<div class="vac ${selected.has(r.id) ? 'sel' : ''} ${isDone(r) ? 'done' : ''} ${tab === 'ai' && aiPick(r.id)?.struck ? 'struck' : ''}" data-id="${esc(r.id)}">
+  const notes = [r.llm_summary, r.status !== 'ready' && r.apply_note].filter(Boolean).map(esc).join(' · ');
+  const cls = ['vac', isApplied(r) && 'done', pick?.struck && 'struck', select && chosen.has(r.id) && 'sel'].filter(Boolean).join(' ');
+  const lead = select ? `<input type="checkbox" class="choose" ${chosen.has(r.id) ? 'checked' : ''} aria-label="Выбрать">`
+    : rank ? `<span class="rank">${rank}</span>` : '<span></span>';
+  const side = pick ? `<button type="button" class="btn small" data-strike="${pick.struck ? 0 : 1}">${pick.struck ? 'Вернуть' : 'Вычеркнуть'}</button>` : '';
+  return `<div class="${cls}" data-id="${esc(r.id)}">
     <div class="vac-head">
-      <input type="checkbox" class="pick" ${selected.has(r.id) ? 'checked' : ''}>
-      <div><div class="vac-title">${esc(r.title)} ${q}${mail}${st}</div><div class="vac-sub">${sub}</div>${note ? `<div class="vac-sub">${note}</div>` : ''}${tab === 'ai' ? aiExtraHTML(r.id) : ''}</div>
-      <div class="vac-side">${esc(when)}${tab === 'ai' ? aiStrikeBtnHTML(r.id) : ''}</div>
+      ${lead}
+      <div><div class="vac-title">${iconsHTML(r)}${esc(r.title)}</div>
+        <div class="vac-sub">${sub}</div>
+        ${pick?.why ? `<div class="why">${esc(pick.why)}</div>` : ''}${pick?.risks ? `<div class="risk">Риски: ${esc(pick.risks)}</div>` : ''}
+        ${notes ? `<div class="vac-sub">${notes}</div>` : ''}</div>
+      <div class="vac-side">${side}</div>
     </div>
     ${open.has(r.id) ? `<div class="vac-body">${detailHTML(r)}</div>` : ''}
   </div>`;
@@ -143,160 +196,295 @@ function rowHTML(r) {
 
 function detailHTML(r) {
   const d = details[r.id];
-  let html = `<div class="row"><a href="${esc(r.url)}" target="_blank" rel="noopener"><button>Открыть на hh</button></a></div>`;
-  if (r.letter_hint) {
-    html += `<div class="mailbox"><h4>✉ Требование к сопроводительному письму</h4><div>${esc(r.letter_hint)}</div>
-      <div class="hint">${r.letter && r.letter !== '' ? 'Письмо под это требование есть — смотри во вкладке «Отклики».' : 'Нейронка напишет письмо под это требование, когда обработает выгрузку.'}</div></div>`;
-  }
-  if (!d) { loadDetail(r.id); return html + '<div class="hint">загружаю…</div>'; }
+  if (!d) { loadDetail(r.id); return '<div class="hint">загружаю…</div>'; }
+  let html = `<div class="row"><a class="btn" href="${esc(r.url)}" target="_blank" rel="noopener">Открыть на hh</a></div>`;
+  if (r.letter_hint) html += `<div class="mailbox"><h4>Требование к сопроводительному письму</h4><div>${esc(r.letter_hint)}</div></div>`;
   if (d.skills?.length) html += `<h4>Ключевые навыки</h4><div class="chips">${d.skills.map(s => `<span class="chip">${esc(s)}</span>`).join('')}</div>`;
-  if (d.requirements?.length) html += `<h4>Требования</h4><ul class="pc">${d.requirements.slice(0, 15).map(x => `<li>${esc(x)}</li>`).join('')}</ul>`;
-  if (d.questions?.length || tab === 'short') html += qaHTML(d);
+  if (d.requirements?.length) html += `<h4>Требования</h4><ul>${d.requirements.slice(0, 15).map(x => `<li>${esc(x)}</li>`).join('')}</ul>`;
+  html += isApplied(r) ? sentHTML(d) : formHTML(d);
   if (d.description) html += `<h4>Описание</h4><div class="desc">${esc(d.description)}</div>`;
   return html;
 }
 
-async function loadDetail(id) {
-  details[id] = await api('/api/vacancy/' + id);
-  updateCard(id);
-}
-
-// Перерисовать одну карточку, не трогая остальные; её заголовок остаётся на том же месте экрана
-function updateCard(id) {
-  const el = document.querySelector(`#list .vac[data-id="${CSS.escape(id)}"]`);
-  const r = rows.find(x => x.id === id);
-  if (!el || !r) return;
-  const top = el.getBoundingClientRect().top;
-  el.outerHTML = rowHTML(r);
-  const now = document.querySelector(`#list .vac[data-id="${CSS.escape(id)}"]`);
-  if (now) window.scrollBy(0, now.getBoundingClientRect().top - top);
-}
-
-// ---------------- анкета ----------------
-function qaHTML(d) {
+// Что ушло с откликом: вопросы анкеты и ответы, только для чтения
+const answerText = a => (Array.isArray(a) ? a : [a])
+  .map(x => (x && typeof x === 'object' ? [x.option, x.text].filter(Boolean).join(': ') : x))
+  .filter(x => x !== '' && x != null).join(', ');
+function sentHTML(d) {
   const qs = d.questions || [];
-  let html = `<h4>Анкета (${qs.length ? qs.length + ' вопр.' : d.has_tests ? 'соберётся при отклике' : 'вопросов нет'})</h4>`;
+  let html = qs.length ? `<h4>Анкета при отклике: ${qs.length} вопр.</h4><ol class="sent">${qs.map(q =>
+    `<li><div class="qt">${esc(q.question)}</div><div class="ans">${esc(answerText(q.answer)) || '<span class="hint">без ответа</span>'}</div></li>`).join('')}</ol>`
+    : `<div class="hint">${d.has_tests ? 'Анкета была на странице отклика, вопросы не сохранились.' : 'Анкеты не было.'}</div>`;
+  if (d.letter && d.letter.trim()) html += `<h4>Письмо для этой вакансии</h4><div class="desc">${esc(d.letter)}</div>`;
+  return html;
+}
+
+// ---------------- анкета: заполнить вручную и откликнуться ----------------
+function formHTML(d) {
+  const qs = d.questions || [];
+  const own = !!(d.letter && d.letter.trim());
+  if (!qs.length && !d.letter_hint && !own) {
+    return `<div class="row"><button type="button" class="btn primary" data-apply-one>Откликнуться</button>
+      <span class="hint">${d.has_tests ? 'Анкета соберётся при отклике.' : 'Анкеты нет.'}</span></div>`;
+  }
+  let html = qs.length ? `<h4>Анкета: ${qs.length} вопр.</h4>` : '';
   html += qs.map((q, i) => {
     const a = q.answer;
     const src = q.answer_source ? `<span class="src">${esc(q.answer_source)}</span>` : '';
     let input;
     if (q.type === 'radio' || q.type === 'checkbox') {
-      const custom = q.customOptions || [];
-      const chosen = Array.isArray(a) ? a.map(x => typeof x === 'object' ? x.option : x) : [typeof a === 'object' && a ? a.option : a];
+      const picked = (Array.isArray(a) ? a : [a]).map(x => (x && typeof x === 'object' ? x.option : x));
       const ctext = (Array.isArray(a) ? a : [a]).find(x => x && typeof x === 'object')?.text || '';
-      input = (q.options || []).map(o => `<label><input type="${q.type}" name="q${d.id}_${i}" value="${esc(o)}" ${chosen.includes(o) ? 'checked' : ''}> ${esc(o)}</label>`).join('');
-      if (custom.length) input += `<input type="text" data-custom placeholder="Текст для «${esc(custom[0])}»" value="${esc(ctext)}">`;
+      input = (q.options || []).map(o => `<label><input type="${q.type}" name="q${esc(d.id)}_${i}" value="${esc(o)}" ${picked.includes(o) ? 'checked' : ''}> ${esc(o)}</label>`).join('');
+      if ((q.customOptions || []).length) input += `<input type="text" data-custom placeholder="Текст для «${esc(q.customOptions[0])}»" value="${esc(ctext)}">`;
+    } else if (q.type === 'unknown') {
+      input = '<div class="hint">Вопрос не распознан — ответишь на странице отклика.</div>';
     } else {
       input = `<textarea rows="2">${esc(typeof a === 'string' ? a : '')}</textarea>`;
     }
-    return `<div class="qa" data-i="${i}"><div class="qt">${i + 1}. ${esc(q.question)}${src}</div>${input}</div>`;
+    return `<div class="qa" data-i="${i}" data-type="${esc(q.type)}"><div class="qt">${i + 1}. ${esc(q.question)}<span class="req">*</span>${src}</div>${input}</div>`;
   }).join('');
-  if (tab === 'short') {
-    const own = !!(d.letter && d.letter.trim());
-    html += `<h4>Сопроводительное письмо ${own ? '<span class="src">своё для этой вакансии</span>' : '<span class="src">общее (кнопка «✉ Сопроводительное письмо»)</span>'}</h4>
-      <textarea class="letter" rows="8">${esc(own ? d.letter : letterTemplate)}</textarea>
-      <div class="row"><button data-one="save_qa" class="primary">Сохранить</button>
-        ${own ? '<button data-one="reset_letter">Вернуть общее письмо</button>' : ''}
-        <span class="hint">Поменяешь текст здесь — у этой вакансии будет своё письмо.</span></div>`;
+  if (d.letter_hint || own) {
+    html += `<h4>Письмо для этой вакансии</h4>
+      <textarea class="letter" rows="7" placeholder="Выполни требование работодателя из блока выше">${esc(own ? d.letter : letterTemplate)}</textarea>`;
   }
+  html += `<div class="row"><button type="button" class="btn" data-save>Сохранить</button>
+    <button type="button" class="btn primary" data-apply-one>Откликнуться</button>
+    <span class="hint" data-form-hint></span></div>`;
   return html;
 }
 
-function readQA(card, d) {
-  const qs = structuredClone(d.questions || []);
+// Ответ на вопрос из формы карточки
+function readAnswer(box, q) {
+  if (q.type === 'radio' || q.type === 'checkbox') {
+    const picked = [...box.querySelectorAll('input:checked')].map(x => x.value);
+    const ctext = box.querySelector('[data-custom]')?.value.trim();
+    const wrap = o => ((q.customOptions || []).includes(o) ? { option: o, text: ctext || '' } : o);
+    return q.type === 'radio' ? (picked[0] ? wrap(picked[0]) : '') : picked.map(wrap);
+  }
+  return box.querySelector('textarea')?.value.trim() ?? q.answer;
+}
+const isEmpty = a => a === '' || a == null || (Array.isArray(a) && !a.length) || (typeof a === 'object' && !Array.isArray(a) && !String(a.text || '').trim());
+
+function readForm(card) {
+  const d = details[card.dataset.id];
+  const questions = structuredClone(d.questions || []);
   card.querySelectorAll('.qa').forEach(box => {
-    const q = qs[+box.dataset.i];
-    let ans;
-    if (q.type === 'radio' || q.type === 'checkbox') {
-      const picked = [...box.querySelectorAll('input[type=radio]:checked, input[type=checkbox]:checked')].map(x => x.value);
-      const ctext = box.querySelector('[data-custom]')?.value.trim();
-      const wrap = o => (q.customOptions || []).includes(o) ? { option: o, text: ctext || '' } : o;
-      ans = q.type === 'radio' ? (picked[0] ? wrap(picked[0]) : '') : picked.map(wrap);
-    } else ans = box.querySelector('textarea').value.trim();
+    const q = questions[+box.dataset.i];
+    if (q.type === 'unknown') return;
+    const ans = readAnswer(box, q);
     if (JSON.stringify(ans) !== JSON.stringify(q.answer)) { q.answer = ans; q.answer_source = 'ты'; }
   });
-  return { questions: qs, letter: card.querySelector('.letter')?.value };
+  const letter = card.querySelector('.letter');
+  return { questions, ...(letter ? { letter: letter.value } : {}) };
 }
 
-// ---------------- выделение ----------------
-function updateSel(total) {
-  const n = selected.size;
-  $('#selCount').textContent = n ? `Выбрано: ${n} из ${total}` : `Вакансий: ${total}`;
-  $('#deleteSel').disabled = $('#exportSel').disabled = $('#applySel').disabled = !n;
-  $('#applyBox').hidden = !['pick', 'short'].includes(tab);
-  $('#letterAfterBtn').hidden = tab !== 'done';
-  $('#clearList').hidden = tab === 'done';
+// «Откликнуться» активна, только когда на все обязательные вопросы есть ответ (и письмо под требование не пустое)
+function updateForm(card) {
+  const btn = card.querySelector('[data-apply-one]');
+  if (!btn || !details[card.dataset.id]) return;
+  const { questions, letter } = readForm(card);
+  const missing = questions.filter(q => q.type !== 'unknown' && isEmpty(q.answer)).length;
+  const r = byId(card.dataset.id);
+  const letterBad = r?.letter_hint && (!letter?.trim() || letter.trim() === letterTemplate.trim());
+  btn.disabled = !!(missing || letterBad);
+  const hint = card.querySelector('[data-form-hint]');
+  if (hint) hint.textContent = missing ? `Нет ответа на ${missing} вопр.` : letterBad ? 'Допиши письмо под требование работодателя' : (flash[card.dataset.id] || '');
 }
 
-// ⚡ Простая вакансия: нет анкеты и нет требований к письму — можно откликнуться сразу, без нейронки
-const isSimple = r => !r.q_count && !r.has_tests && !r.letter_hint;
+async function loadDetail(id) {
+  details[id] = await api('/api/vacancy/' + id);
+  refreshCard(id);
+}
 
-$('#selectAll').onclick = () => { visibleRows().forEach(r => selected.add(r.id)); render(); };
-$('#selectSimple').onclick = () => {
-  selected.clear();
-  const simple = visibleRows().filter(isSimple);
-  simple.forEach(r => selected.add(r.id));
-  render();
-  if (!simple.length) alert('Простых вакансий (без ❗ анкеты и без ✉ требования к письму) в списке нет');
-};
-$('#selectNone').onclick = () => { selected.clear(); render(); };
+function refreshCard(id) {
+  const el = $(`#list .vac[data-id="${CSS.escape(id)}"]`);
+  const r = byId(id);
+  if (!el || !r) return;
+  const pick = tab === 'top' ? pickOf(id) : null;
+  const rank = Number(el.querySelector('.rank')?.textContent) || 0;
+  const top = el.getBoundingClientRect().top;
+  el.outerHTML = cardHTML(r, { pick, rank, select: tab === 'simple' });
+  const now = $(`#list .vac[data-id="${CSS.escape(id)}"]`);
+  if (now) { window.scrollBy(0, now.getBoundingClientRect().top - top); updateForm(now); }
+}
 
-// 🧹 Очистить список: всё, что видно на вкладке сейчас (поиск и фильтры учитываются)
-$('#clearList').onclick = async () => {
-  const ids = visibleRows().map(r => r.id);
-  if (!ids.length) return alert('Список пуст');
-  if (!confirm(`Очистить список: удалить ${ids.length} вакансий с этой вкладки?
+async function saveForm(card) {
+  const id = card.dataset.id;
+  const res = await api('/api/vacancy/' + id, readForm(card));
+  delete card.dataset.dirty;
+  delete details[id];
+  await loadRows();
+  return res;
+}
 
-Отправленные отклики не удаляются.`)) return;
-  const r = await api('/api/delete', { ids });
-  selected.clear();
-  ids.forEach(id => { open.delete(id); delete details[id]; });
-  if (r.kept) alert(`Удалено: ${r.deleted}. Оставлено ${r.kept} с отправленным откликом.`);
-  loadRows();
-};
+// ---------------- отклики ----------------
+function startApply(ids, mode, extra = {}) {
+  return api('/api/action', { action: 'apply', ids, mode, ...extra });
+}
+const modeName = m => (m === 'auto' ? 'автоматически' : 'жму сам — «Откликнуться» в браузере нажимаешь ты');
 
-$('#deleteSel').onclick = async () => {
-  const ids = [...selected];
-  if (!confirm(`Удалить из списка ${ids.length} вакансий?`)) return;
-  const r = await api('/api/delete', { ids });
-  selected.clear();
-  ids.forEach(id => { open.delete(id); delete details[id]; });
-  if (r.kept) alert(`Удалено: ${r.deleted}. Не удалено ${r.kept}: на них уже отправлен отклик, они нужны, чтобы не откликнуться повторно.`);
-  loadRows();
-};
-
-$('#exportSel').onclick = () => doExport([...selected]);
-
-// ✉ Дослать письмо: выделенные — или все отправленные без письма
-$('#letterAfterBtn').onclick = () => {
-  const noLetter = rows.filter(r => r.status === 'applied' && /без письма|письмо не/.test(r.apply_note || ''));
-  const ids = selected.size ? [...selected] : noLetter.map(r => r.id);
-  if (!ids.length) return alert('Нет откликов без письма. Можно выделить нужные вручную');
-  if (!confirm(`Дослать письмо к ${ids.length} откликам${selected.size ? ' (выделенные)' : ' (все, что ушли без письма)'}?\n\n` +
-    'Система откроет каждую вакансию в браузере и вставит письмо, а «Отправить» под письмом нажимаешь ты.')) return;
-  api('/api/action', { action: 'letter_after', ids });
-};
-
-
-$('#applySel').onclick = () => applyIds([...selected]);
-
-// Отклик на список вакансий (из выделения или из группы AI Help)
-function applyIds(idList) {
+$('#topApply').onclick = () => {
+  const act = activePicks().map(it => byId(it.id)).filter(r => r && !isApplied(r));
+  const ids = act.filter(r => r.can_apply).map(r => r.id);
+  const skipped = act.length - ids.length;
+  if (!ids.length) return alert(act.length ? 'Ни одна вакансия подборки ещё не готова: ответь на вопросы анкет (шаг 2) или заполни их в карточках.' : 'В подборке нет вакансий без отклика.');
   const mode = $('#applyMode').value;
-  // Откликаемся на простые и на подготовленные («готова к отклику»); с анкетой/требованием без подготовки — пропускаем
-  const chosen = idList.map(id => rows.find(r => r.id === id)).filter(r => r && !isDone(r));
-  const ids = chosen.filter(r => isSimple(r) || r.status === 'ready').map(r => r.id);
-  const skipped = chosen.length - ids.length;
-  if (!ids.length) return alert('Среди выбранных нет вакансий, на которые можно откликнуться сразу.\n' +
-    'С ❗ анкетой или ✉ требованием к письму — сначала через нейронку (шаги 3–4), потом из вкладки «Отклики».');
-  const msg = [`Откликнуться на ${ids.length} вакансий с общим письмом` + (mode === 'auto' ? ' — АВТОМАТИЧЕСКИ' : mode === 'dry' ? ' (тест, без отправки)' : ' (кнопку на hh жмёшь сам)') + '?'];
-  if (skipped) msg.push(`Пропущу ${skipped}: у них ❗ анкета или ✉ требование к письму, а ответы ещё не подготовлены.`);
-  if (!confirm(msg.join('\n\n'))) return;
-  api('/api/action', { action: 'apply', ids, mode });
-}
+  const msg = [`Откликнуться на ${vacN(ids.length)} из подборки? Режим: ${modeName(mode)}.`];
+  if (skipped) msg.push(`Пропущу ${skipped}: у них нет ответов на вопросы или письма под требование.`);
+  if (confirm(msg.join('\n\n'))) startApply(ids, mode);
+};
 
-// ---------------- ✉ общее сопроводительное письмо ----------------
-let letterTemplate = '';
+$('#simpleApply').onclick = () => {
+  const ids = [...chosen];
+  if (!confirm(`Откликнуться автоматически на ${vacN(ids.length, 'прост')}?\n\nОтклик уйдёт от твоего имени с общим сопроводительным письмом.`)) return;
+  startApply(ids, 'auto', { quick: true });
+};
+$('#simpleAll').onclick = () => { simpleRows().forEach(r => chosen.add(r.id)); render(); };
+$('#simpleNone').onclick = () => { chosen.clear(); render(); };
+
+$('#applyMode').onchange = e => {
+  store.set('applyMode', e.target.value);
+  api('/api/action', { action: 'set_mode', mode: e.target.value });  // действует и на уже идущие отклики
+};
+$('#skipConfirm').onclick = () => api('/api/action', { action: 'skip_confirm' });
+
+// ---------------- клики по списку ----------------
+document.addEventListener('click', async e => {
+  const t = e.target;
+  if (t.dataset.act) return api('/api/action', { action: t.dataset.act });
+  if (t.dataset.tab) { tab = t.dataset.tab; store.set('tab', tab); return render(); }
+  const card = t.closest('#list .vac');
+  if (!card) return;
+  const id = card.dataset.id;
+  if (t.classList.contains('choose')) {
+    t.checked ? chosen.add(id) : chosen.delete(id);
+    card.classList.toggle('sel', t.checked);
+    $('#simpleCount').textContent = `Выбрано: ${chosen.size} из ${simpleRows().length}`;
+    $('#simpleApply').disabled = !chosen.size;
+    return;
+  }
+  if (t.dataset.strike !== undefined) {
+    const struck = t.dataset.strike === '1', it = pickOf(id);
+    if (it) { if (struck) it.struck = true; else delete it.struck; }  // сразу на экране, сервер — следом
+    render();
+    return api('/api/top/strike', { id, struck });
+  }
+  if (t.dataset.save !== undefined) {
+    flash[id] = 'Сохранено';
+    await saveForm(card);
+    return;
+  }
+  if (t.dataset.applyOne !== undefined) {
+    const mode = $('#applyMode').value;
+    const res = card.querySelector('.qa, .letter') ? await saveForm(card) : { can_apply: byId(id)?.can_apply };
+    if (!res.can_apply) return alert('Сначала ответь на все вопросы анкеты' + (byId(id)?.letter_hint ? ' и напиши письмо под требование работодателя' : ''));
+    if (confirm(`Откликнуться на «${byId(id)?.title}»? Режим: ${modeName(mode)}.`)) startApply([id], mode);
+    return;
+  }
+  if (t.closest('.vac-head') && !t.closest('a, button, input')) {
+    open.has(id) ? open.delete(id) : open.add(id);
+    refreshCard(id);
+  }
+});
+// Ввод в анкете: карточка помечается и не перерисовывается, кнопка «Откликнуться» включается по мере заполнения
+document.addEventListener('input', e => {
+  const card = e.target.closest('#list .vac-body')?.closest('.vac');
+  if (!card) return;
+  card.dataset.dirty = '1';
+  delete flash[card.dataset.id];
+  updateForm(card);
+});
+document.addEventListener('change', e => {
+  const card = e.target.closest('#list .vac-body')?.closest('.vac');
+  if (card) { card.dataset.dirty = '1'; updateForm(card); }
+});
+$('#q').oninput = render;
+for (const id of Object.keys(FILTERS)) {
+  $('#' + id).value = store.get('f-' + id) || '';
+  $('#' + id).onchange = () => { store.set('f-' + id, $('#' + id).value); render(); };
+}
+document.addEventListener('toggle', e => { if (e.target.classList?.contains('rest')) restOpen = e.target.open; }, true);
+
+// ---------------- шаг 1: сбор ----------------
+$('#searchUrl').value = store.get('searchUrl') || '';
+$('#pages').value = store.get('pages') || 10;
+$('#collectBtn').onclick = () => {
+  const url = $('#searchUrl').value.trim();
+  if (!/^https:\/\/([\w-]+\.)*hh\.ru\/search\/vacancy/.test(url)) return alert('Вставь ссылку поиска вида https://hh.ru/search/vacancy?...');
+  store.set('searchUrl', url); store.set('pages', $('#pages').value);
+  api('/api/action', { action: 'collect', url, pages: +$('#pages').value });
+};
+
+$('#clearBtn').onclick = async () => {
+  if (!confirm('Очистить весь список?\n\nУдалятся все вакансии, подборка «Топ вакансий» и чаты. ' +
+    'Вакансии, на которые ты уже откликнулся, система запомнит, чтобы не откликнуться повторно.')) return;
+  await api('/api/clear', {});
+  chosen.clear(); open.clear();
+  for (const k in details) delete details[k];
+  loadAll();
+};
+
+// ---------------- обмен с нейронкой: шаги 1 и 2 вкладки «Топ вакансий» ----------------
+let lastPrompt = '';
+async function downloadFiles(files) {
+  for (const f of files) {
+    const a = document.createElement('a');
+    a.href = '/exports/' + encodeURIComponent(f.name);
+    a.download = f.name;
+    document.body.appendChild(a); a.click(); a.remove();
+    await new Promise(r => setTimeout(r, 700));  // браузер не любит пачку скачиваний одновременно
+  }
+}
+async function showExport(title, res, next) {
+  lastPrompt = res.prompt;
+  const copied = await copyText(res.prompt);
+  await downloadFiles(res.files);
+  const total = res.files.reduce((s, f) => s + f.count, 0);
+  $('#exportTitle').textContent = title;
+  $('#exportInfo').innerHTML = `<p>Вакансий: <b>${total}</b>, файлов: <b>${res.files.length}</b>. ${copied ? 'Промпт скопирован.' : 'Промпт не скопировался — нажми кнопку ниже.'}</p>` +
+    res.files.map(f => `<div><a href="/exports/${encodeURIComponent(f.name)}" download>${esc(f.name)}</a> — ${f.count} вакансий</div>`).join('') +
+    '<p class="hint">Проверь в ответе нейронки, что она увидела столько же вакансий: большие файлы иногда обрезаются.</p>';
+  $('#exportNext').textContent = next;
+  $('#exportDlg').showModal();
+}
+$('#copyPrompt').onclick = async () => { if (await copyText(lastPrompt)) alert('Промпт скопирован'); };
+
+$('#topExport').onclick = async () => {
+  if (!rows.some(r => !isApplied(r))) return alert('Нечего отбирать: собери вакансии.');
+  showExport('Скачано для подборки', await api('/api/top/export', {}), 'Нажми «Загрузить подборку» и выбери все файлы ответа разом.');
+};
+$('#answersExport').onclick = async () => {
+  const ids = activePicks().map(it => byId(it.id)).filter(r => r && !isApplied(r) && (r.q_count || r.has_tests || r.letter_hint)).map(r => r.id);
+  if (!activePicks().length) return alert('Сначала получи подборку (шаг 1).');
+  if (!ids.length) return alert('В подборке нет вакансий с анкетой или требованием к письму — можно сразу откликаться (шаг 3).');
+  showExport('Скачано для ответов', await api('/api/answers/export', { ids }), 'Нажми «Загрузить ответы» и выбери все файлы ответа разом.');
+};
+
+const readFiles = async input => { const texts = await Promise.all([...input.files].map(f => f.text())); input.value = ''; return texts; };
+$('#topImport').onchange = async e => {
+  const texts = await readFiles(e.target);
+  if (!texts.length) return;
+  const r = await api('/api/top/import', { texts });
+  alert(`Подборка загружена: ${r.saved.top} + ${r.saved.medium} + ${r.saved.stretch} вакансий.` +
+    (r.dropped_ids.length ? `\nОтброшено неизвестных id: ${r.dropped_ids.length}.` : '') +
+    '\n\nДальше: прочитай подборку, вычеркни лишнее и переходи к шагу 2 «Ответы».');
+  loadTop();
+};
+$('#answersImport').onchange = async e => {
+  const texts = await readFiles(e.target);
+  if (!texts.length) return;
+  const r = await api('/api/answers/import', { texts });
+  alert([`Ответы загружены: вакансий ${r.vacancies || 0}, ответов на вопросы ${r.answers || 0}.`,
+    `Готовы к отклику: ${r.ready || 0}, нужны ответы: ${r.needs_answers || 0}.`,
+    r.unknown_ids ? `Отброшено чужих id: ${r.unknown_ids}.` : '',
+    r.needs_answers ? 'Недостающие ответы заполни в карточках вакансий.' : '',
+    'Дальше: шаг 3 «Откликнуться на все».'].filter(Boolean).join('\n'));
+  for (const k in details) delete details[k];
+  loadRows();
+};
+
+// ---------------- общее сопроводительное письмо ----------------
 api('/api/letter').then(d => { letterTemplate = d.text; });
 $('#letterBtn').onclick = async () => {
   letterTemplate = (await api('/api/letter')).text;
@@ -307,160 +495,30 @@ $('#letterBtn').onclick = async () => {
 $('#letterSave').onclick = async () => {
   await api('/api/letter', { text: $('#letterText').value });
   letterTemplate = $('#letterText').value.trim();
-  $('#letterInfo').textContent = 'Сохранено ✓';
-  details = {};
+  $('#letterInfo').textContent = 'Сохранено';
 };
 
-// ---------------- клики по списку ----------------
-document.addEventListener('click', async e => {
-  const t = e.target;
-  if (t.dataset.act) return api('/api/action', { action: t.dataset.act });
-  if (t.dataset.tab) {
-    tab = t.dataset.tab; selected.clear();
-    document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b === t));
-    return render();
-  }
-  const card = t.closest('.vac');
-  if (!card) return;
-  const id = card.dataset.id;
-  if (t.classList.contains('pick')) {
-    t.checked ? selected.add(id) : selected.delete(id);
-    card.classList.toggle('sel', t.checked);
-    return updateSel(visibleRows().length);
-  }
-  if (t.dataset.one === 'save_qa') {
-    await api('/api/vacancy/' + id, readQA(card, details[id]));
-    delete details[id];
-    return loadRows();
-  }
-  if (t.dataset.one === 'reset_letter') {
-    await api('/api/vacancy/' + id, { letter: '' }); // пусто = общее письмо
-    delete details[id];
-    return loadRows();
-  }
-  if (t.closest('.vac-head') && !t.closest('a') && !t.closest('[data-ai-strike]')) {
-    open.has(id) ? open.delete(id) : open.add(id);
-    updateCard(id); // только эта карточка — список и экран на месте
-  }
-});
-
-$('#skipConfirm').onclick = () => api('/api/action', { action: 'skip_confirm' });
-// Режим отклика: запоминается и сразу применяется — в том числе к уже идущим откликам
-// Два одинаковых переключателя: в «Вакансиях»/«Откликах» и во вкладке AI Help — всегда показывают одно и то же
-function savedMode() { try { return localStorage.getItem('applyMode'); } catch (e) { return null; } }
-function showMode(v) { $('#applyMode').value = $('#aiApplyMode').value = v; }
-if (savedMode()) showMode(savedMode());
-const onModeChange = e => {
-  $('#applyMode').dataset.touched = '1';
-  showMode(e.target.value);
-  try { localStorage.setItem('applyMode', e.target.value); } catch (err) {}
-  api('/api/action', { action: 'set_mode', mode: e.target.value });
-};
-$('#applyMode').onchange = onModeChange;
-$('#aiApplyMode').onchange = onModeChange;
-$('#q').oninput = render;
-$('#onlyQ').onchange = render;
-$('#onlyMail').onchange = render;
-
-// ---------------- шаг 2: сбор по ссылке ----------------
-const store = { get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } },
-                set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} } };
-$('#searchUrl').value = store.get('searchUrl') || '';
-$('#pages').value = store.get('pages') || 10;
-$('#collectBtn').onclick = () => {
-  const url = $('#searchUrl').value.trim();
-  if (!/^https:\/\/([\w-]+\.)*hh\.ru\/search\/vacancy/.test(url)) return alert('Вставь ссылку поиска вида https://hh.ru/search/vacancy?...');
-  store.set('searchUrl', url); store.set('pages', $('#pages').value);
-  api('/api/action', { action: 'collect', url, pages: +$('#pages').value });
-};
-
-// ---------------- шаг 3: скачать (pipeline_*.json по 50, как в hh-vacinfo) ----------------
-async function downloadExports(files) {
-  for (const f of files) {
-    const a = document.createElement('a');
-    a.href = '/exports/' + encodeURIComponent(f.name);
-    a.download = f.name;
-    document.body.appendChild(a); a.click(); a.remove();
-    await new Promise(r => setTimeout(r, 700)); // браузер не любит пачку скачиваний одновременно
-  }
-}
-async function doExport(ids) {
-  if (!ids.length) return alert('Нечего скачивать: в списке пусто');
-  const { files } = await api('/api/export', { ids });
-  await downloadExports(files);
-  const total = files.reduce((s, f) => s + f.count, 0);
-  store.set('procExpected', total);
-  const withQ = ids.filter(id => { const r = rows.find(x => x.id === id); return r && (r.q_count || r.has_tests); }).length;
-  $('#exportInfo').innerHTML = `<p>В выгрузке вакансий: <b>${total}</b>, из них с ❗ анкетой: <b>${withQ}</b>. Файлов: <b>${files.length}</b>.</p>` +
-    files.map(f => `<div><a href="/exports/${encodeURIComponent(f.name)}" download>${esc(f.name)}</a> — <b>${f.count}</b> вакансий</div>`).join('') +
-    `<p class="warn">⚠ Проверь сводку нейронки: «Во входе» должно быть столько же вакансий, сколько в файле. ` +
-    `Меньше — файл обрезан, часть вакансий потеряна: отправь её заново отдельным чатом.</p>`;
-  $('#exported').showModal();
-}
-// Кнопка шага 3: выделенные, а если ничего не выделено — все вакансии в текущем списке
-$('#exportBtn').onclick = () => doExport(selected.size ? [...selected] : visibleRows().map(r => r.id));
-const copyProc = async () => { const { prompt } = await api('/api/prompt'); await navigator.clipboard.writeText(prompt); alert('Промпт скопирован: вставь его в чат вместе с файлом'); };
-$('#copyProcPrompt').onclick = copyProc;
-$('#copyProcPrompt2').onclick = copyProc;
-
-// ---------------- шаг 4: загрузить ответ нейронки ----------------
-$('#importFile').onchange = async e => {
-  let imported = 0;
-  const sum = { vacancies: 0, apply: 0, maybe: 0, skip: 0, answers: 0, ready: 0, needs_answers: 0, unknown_ids: 0 };
-  let results = false;
-  for (const f of e.target.files) {
-    const r = await api('/api/import', { text: await f.text() });
-    if (r.result) { results = true; for (const k in sum) sum[k] += r.result[k] || 0; } else imported += r.imported;
-  }
-  e.target.value = '';
-  const expected = +store.get('procExpected') || 0;
-  const lost = results && expected && sum.vacancies < expected
-    ? `⚠ В выгрузке было ${expected}, в ответе ${sum.vacancies}: ${expected - sum.vacancies} не обработано (обрезанный файл или не все части). ` +
-      'Необработанные остались во «Вакансиях» — выгрузи их заново.'
-    : '';
-  alert(results
-    ? [`Ответ нейронки загружен.`,
-       `Вакансий: ${sum.vacancies}${expected ? ` из ${expected} выгруженных` : ''} (apply ${sum.apply}, maybe ${sum.maybe}, skip ${sum.skip})`,
-       lost,
-       `Ответов на вопросы: ${sum.answers}`,
-       `Готовы к отклику: ${sum.ready}, нужны ответы: ${sum.needs_answers}`,
-       sum.unknown_ids ? `Отброшено чужих/выдуманных id: ${sum.unknown_ids}` : '',
-       '', 'Дальше: вкладка «Отклики» → «Выбрать все» → «Откликнуться».'].join('\n')
-    : `Импортировано вакансий: ${imported}`);
-  if (results) { tab = 'short'; document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === 'short')); }
-  details = {};
-  loadRows();
-};
-
-// ---------------- 💬 чаты ----------------
-let chats = [];
+// ---------------- чаты ----------------
 const CHAT_KIND = { invite: 'приглашение', question: 'вопрос', unknown: 'непонятно', reject: 'отказ', auto: 'автоответ', own: 'твоё сообщение' };
-async function loadChats() {
-  chats = await api('/api/chats');
-  const waiting = chats.filter(c => c.unread && ['invite', 'question', 'unknown'].includes(c.kind)).length;
-  $('#c-chats').textContent = waiting || '';
-  if (tab === 'chats') renderChats();
-}
 function chatHTML(c) {
   const host = (rows[0]?.url || 'https://hh.ru/').split('/vacancy/')[0].replace(/\/$/, '');
   return `<div class="chat ${c.closed_at ? 'closed' : ''}">
     <div><span class="who">${esc(c.company)}</span> · ${esc(c.title)} <span class="badge k-${esc(c.kind)}">${esc(CHAT_KIND[c.kind] || c.kind)}</span>
       ${c.closed_at ? '<span class="badge">прочитано</span>' : ''}</div>
-    <a href="${esc(host + '/chat/' + c.id)}" target="_blank" rel="noopener"><button>Открыть чат</button></a>
+    <a class="btn small" href="${esc(host + '/chat/' + c.id)}" target="_blank" rel="noopener">Открыть чат</a>
     <div class="msg">${esc(c.message)}</div>
-    <div class="why">${esc(c.reason || '')}</div>
+    <div class="why-chat">${esc(c.reason || '')}</div>
   </div>`;
 }
 function renderChats() {
+  if (!chats.length) return empty('Чаты ещё не проверялись. Нажми «Проверить чаты»: система прочитает список и ничего не откроет.');
   const keep = chats.filter(c => ['invite', 'question', 'unknown'].includes(c.kind) && c.unread);
   const close = chats.filter(c => ['reject', 'auto'].includes(c.kind) && !c.closed_at);
   const closed = chats.filter(c => c.closed_at).slice(0, 50);
-  const group = (title, list, empty) => `<div class="chatgroup"><h4>${title} (${list.length})</h4>${list.length ? list.map(chatHTML).join('') : `<div class="hint">${empty}</div>`}</div>`;
-  $('#list').innerHTML = !chats.length
-    ? '<div class="empty">Чаты ещё не проверялись. Нажми «🔍 Проверить чаты»: система прочитает список и ничего не откроет.</div>'
-    : group('📩 Ждут тебя — приглашения, вопросы, непонятное', keep, 'Новых нет') +
-      group('✓ Закрою — отказы и автоответы', close, 'Нечего закрывать') +
-      group('Уже прочитано системой', closed, '—');
+  const group = (title, list, none) => `<section class="group"><h3>${title} <span class="hint">${list.length}</span></h3>${list.length ? list.map(chatHTML).join('') : `<div class="hint">${none}</div>`}</section>`;
+  return group('Ждут тебя — приглашения, вопросы, непонятное', keep, 'Новых нет') +
+    group('Закрою — отказы и автоответы', close, 'Нечего закрывать') +
+    group('Уже прочитано системой', closed, '—');
 }
 $('#chatsScan').onclick = () => api('/api/action', { action: 'chats' });
 $('#chatsClose').onclick = () => {
@@ -469,182 +527,11 @@ $('#chatsClose').onclick = () => {
     'Список перед этим перечитается. Приглашения, вопросы и непонятное не трогаю.')) return;
   api('/api/action', { action: 'chats', close: true });
 };
-loadChats();
 
-// ---------------- ✨ AI Help: подборка ИИ-агента по резюме ----------------
-let aiPicks = null;
-const AI_GROUPS = [
-  ['top', '🎯 Идеально подходят', 0, 'стек, уровень и задачи совпадают с резюме'],
-  ['medium', '👍 Подходят средне', 0, '1–2 расхождения'],
-  ['stretch', '🚀 Мало подходят, но похожи на мою специфику', 0, 'требования завышены или условия хуже, но откликнуться можно'],
-];
-async function loadAI() {
-  aiPicks = await api('/api/agent/picks');
-  const n = AI_GROUPS.reduce((s, [g]) => s + ((aiPicks && aiPicks[g]) || []).length, 0);
-  $('#c-ai').textContent = n || '';
-  if (tab === 'ai') renderAI();
-}
-function aiCardHTML(it, i) {
-  const v = it.vacancy, r = rows.find(x => x.id === it.id) || {};
-  const sub = [v.company, v.salary, v.experience, v.format, v.city].filter(Boolean).map(esc).join(' · ');
-  const q = (r.q_count || v.has_questions) ? '<span class="badge q">❗ анкета</span>' : '';
-  // ✉ — кликабельный: раскрывает текст требования прямо в карточке
-  const mail = v.letter_requirement
-    ? `<button type="button" class="badge mail ai-mail-toggle" data-ai-mail="${esc(it.id)}" aria-expanded="${aiMailOpen.has(it.id)}"
-        title="Показать требование работодателя к письму">✉ требование к письму ${aiMailOpen.has(it.id) ? '▴' : '▾'}</button>` : '';
-  const done = isDone(r) ? '<span class="badge applied">✓ откликнулись</span>' : '';
-  const own = r.letter && r.letter.trim();
-  const mailBox = v.letter_requirement && aiMailOpen.has(it.id) ? `<div class="mailbox">
-      <h4>✉ Требование к сопроводительному письму</h4><div>${esc(v.letter_requirement)}</div>
-      <div class="hint">${own ? 'Письмо под это требование есть — смотри во вкладке «Отклики».'
-        : 'Письма под требование пока нет: «⇩ Для нейронки» → нейронка напишет его, затем «⇧ Загрузить ответ». Или напиши сам во вкладке «Отклики».'}</div>
-    </div>` : '';
-  return `<div class="aicard ${isDone(r) ? 'done' : ''}">
-    <div class="ai-n">${i + 1}</div>
-    <div><div class="vac-title"><a href="${esc(v.url)}" target="_blank" rel="noopener">${esc(v.title)}</a> ${q}${mail}${done}</div>
-      <div class="vac-sub">${sub}</div>
-      ${it.why ? `<div class="ai-why">✓ ${esc(it.why)}</div>` : ''}
-      ${it.risks ? `<div class="ai-risk">⚠ ${esc(it.risks)}</div>` : ''}
-      ${mailBox}</div>
-  </div>`;
-}
-// Строка вакансии AI Help = строка основной вкладки (клик раскрывает подробности) + «почему подходит / риски»
-function aiRowHTML(it, i) {
-  const r = rows.find(x => x.id === it.id);
-  return r ? rowHTML(r) : aiCardHTML(it, i);  // нет в списке (удалили) — короткая карточка
-}
-// Вакансия в подборке (с пометкой struck) — для зачёркивания и кнопки «вычеркнуть / вернуть»
-function aiPick(id) {
-  for (const [g] of AI_GROUPS) {
-    const it = ((aiPicks && aiPicks[g]) || []).find(x => x.id === id);
-    if (it) return it;
-  }
-  return null;
-}
-const aiActive = g => ((aiPicks && aiPicks[g]) || []).filter(it => !it.struck);  // без вычеркнутых
-function aiStrikeBtnHTML(id) {
-  const struck = aiPick(id)?.struck;
-  return `<br><button type="button" class="ai-strike" data-ai-strike="${esc(id)}" data-struck="${struck ? 1 : 0}"
-    title="${struck ? 'Вернуть в подборку — снова попадёт в экспорт' : 'Вычеркнуть — останется на месте, но не попадёт в экспорт; можно вернуть'}">${struck ? '↺ вернуть' : '✕ вычеркнуть'}</button>`
-    + (struck ? '<div class="ai-struck-note">не попадёт в экспорт</div>' : '');
-}
-function aiExtraHTML(id) {
-  for (const [g] of AI_GROUPS) {
-    const i = ((aiPicks && aiPicks[g]) || []).findIndex(x => x.id === id);
-    if (i < 0) continue;
-    const it = aiPicks[g][i];
-    return `<div class="ai-why"><b class="ai-rank">#${i + 1}</b> ✓ ${esc(it.why || '')}</div>` + (it.risks ? `<div class="ai-risk">⚠ ${esc(it.risks)}</div>` : '');
-  }
-  return '';
-}
-function renderAI() {
-  const p = aiPicks;
-  if (!p || p.error || !AI_GROUPS.some(([g]) => (p[g] || []).length)) {
-    $('#list').innerHTML = `<div class="empty">${p && p.error ? esc(p.error) + '<br><br>' : ''}Подборки пока нет.<br><br>
-      Как получить: «📋 Задание для агента» — вставь его локальному ИИ-агенту с доступом к папке приложения
-      (например, Claude Code): он прочитает резюме и вакансии и запишет подборку сам.</div>`;
-    return;
-  }
-  let html = p.summary ? `<div class="ai-summary"><b>Вывод агента</b>${p.by ? ` <span class="hint">· ${esc(p.by)} · ${esc(p.generated_at || '')}</span>` : ''}<p>${esc(p.summary)}</p></div>` : '';
-  for (const [g, title, n, hint] of AI_GROUPS) {
-    const items = p[g] || [];
-    html += `<section class="aigroup" data-group="${g}">
-      <div class="aigroup-head"><h3>${title} <span class="hint">${items.length}${n ? ` из ${n}` : ''}${items.length - aiActive(g).length ? ` · вычеркнуто ${items.length - aiActive(g).length}` : ''} · ${hint}</span></h3>
-        <div class="row" style="margin:0">
-          <button data-ai-export="${g}" title="Скачать группу для нейронки — ответить на анкеты и требования к письму">⇩ Для нейронки</button>
-          <button data-ai-apply="${g}" class="primary" title="Откликнуться на простые и подготовленные вакансии группы">Откликнуться</button>
-        </div></div>
-      ${items.map(aiRowHTML).join('') || '<div class="hint">пусто</div>'}
-    </section>`;
-  }
-  $('#list').innerHTML = html;
-}
-const aiMailOpen = new Set();
-document.addEventListener('click', async e => {
-  const st = e.target.closest('[data-ai-strike]');
-  if (st) {  // вычеркнуть / вернуть: строка остаётся на месте, экран не прыгает
-    const id = st.dataset.aiStrike, struck = st.dataset.struck !== '1';
-    const it = aiPick(id);
-    if (it) { if (struck) it.struck = true; else delete it.struck; }  // сразу на экране, сервер — следом
-    const card = st.closest('.vac'), top = card ? card.getBoundingClientRect().top : 0;
-    renderAI();
-    const again = document.querySelector(`.aigroup .vac[data-id="${CSS.escape(id)}"]`);
-    if (again) window.scrollBy(0, again.getBoundingClientRect().top - top);
-    api('/api/agent/picks/strike', { id, struck });
-    return;
-  }
-  const m = e.target.closest('[data-ai-mail]');
-  if (m) {  // раскрыть / свернуть требование к письму, экран не прыгает
-    const id = m.dataset.aiMail, top = m.getBoundingClientRect().top;
-    aiMailOpen.has(id) ? aiMailOpen.delete(id) : aiMailOpen.add(id);
-    renderAI();
-    const again = document.querySelector(`[data-ai-mail="${CSS.escape(id)}"]`);
-    if (again) window.scrollBy(0, again.getBoundingClientRect().top - top);
-    return;
-  }
-  const g = e.target.dataset.aiApply || e.target.dataset.aiExport;
-  if (!g || !aiPicks) return;
-  const ids = aiActive(g).map(it => it.id);  // вычеркнутые не трогаем
-  if (!ids.length) return alert('В группе не осталось невычеркнутых вакансий');
-  if (e.target.dataset.aiApply) applyIds(ids); else doExport(ids);
-});
-// ⇩ Экспорт подборки файлом (Markdown: читается глазами, открывается в любом редакторе, удобно переслать)
-$('#aiClear').onclick = async () => {
-  if (!confirm('Очистить подборку AI Help? Вакансии останутся в основном списке, исчезнет только подборка.')) return;
-  await api('/api/agent/picks', { top: [], medium: [], stretch: [], summary: '', by: 'очищено' });
-  loadAI();
-};
-
-$('#aiExportList').onclick = () => {
-  const p = aiPicks;
-  if (!p || !AI_GROUPS.some(([g]) => aiActive(g).length)) return alert('В подборке нечего выгружать: всё вычеркнуто или подборки нет');
-  const date = new Date().toLocaleDateString('ru-RU');
-  const out = [`# Подборка вакансий — ${date}`, ''];
-  if (p.summary) out.push(`> ${p.summary}`, '', p.by ? `_Составил: ${p.by}${p.generated_at ? ', ' + p.generated_at : ''}_` : '', '');
-  for (const [g, title, n, hint] of AI_GROUPS) {
-    const items = aiActive(g);  // вычеркнутые не выгружаем
-    if (!items.length) continue;
-    out.push(`## ${title} (${items.length})`, `_${hint}_`, '');
-    items.forEach((it, i) => {
-      const r = rows.find(x => x.id === it.id) || {}, v = it.vacancy || {};
-      const flags = [(r.q_count || v.has_questions) && '❗ анкета', (r.letter_hint || v.letter_requirement) && '✉ требование к письму',
-        isDone(r) && '✓ откликнулись'].filter(Boolean).join(', ');
-      out.push(`${i + 1}. **[${r.title || v.title}](${r.url || v.url})** — ${r.company || v.company}` + (flags ? ` · ${flags}` : ''));
-      out.push(`   - ${[r.salary_text || v.salary || 'ЗП не указана', r.experience || v.experience, r.work_format || v.format, r.area || v.city].filter(Boolean).join(' · ')}`);
-      if (it.why) out.push(`   - ✓ ${it.why}`);
-      if (it.risks) out.push(`   - ⚠ ${it.risks}`);
-    });
-    out.push('');
-  }
-  const blob = new Blob([out.join('\n')], { type: 'text/markdown;charset=utf-8' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `podborka_${new Date().toISOString().slice(0, 10)}.md`;
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-};
-
-$('#aiExport').onclick = async () => {
-  const d = await api('/api/agent/vacancies');
-  alert(`Данные для агента обновлены: ${d.count} вакансий → v2\\data\\agent\\vacancies.json`);
-};
-$('#aiCopy').onclick = () => copyText(
-  'Открой папку C:\\hh-autoapply\\v2, прочитай AGENT.md и выполни задание: оцени вакансии из data/agent/vacancies.json ' +
-  'по моему резюме (config/resumes) и запиши подборку top 5 / medium 10 / stretch 20 в data/agent/picks.json.',
-  'задание для агента');
-loadAI();
-
-// ---------------- 📊 навыки: что чаще требуют в собранных вакансиях ----------------
+// ---------------- Анализ требований: какие ключевые навыки чаще просят в собранных вакансиях ----------------
 let skillStats = [];
-function skillScope() {
-  // Выделено 2+ — по ним; иначе по всей собранной базе (все вкладки: новые, скрытые, отклики), с учётом поиска.
-  // Раньше считалось только по текущей вкладке — после сортировки там остаётся пара вакансий, и статистика пустая.
-  if (selected.size > 1) return rows.filter(r => selected.has(r.id));
-  const q = $('#q').value.trim().toLowerCase();
-  return rows.filter(r => !q || [r.title, r.company, ...(r.skills || [])].join(' ').toLowerCase().includes(q));
-}
 function computeSkills(vacs) {
-  const map = new Map(); // нормализованное имя -> {name, count}
+  const map = new Map();  // нормализованное имя -> {name, count}
   for (const v of vacs) {
     const seen = new Set();
     for (const s of v.skills || []) {
@@ -658,50 +545,50 @@ function computeSkills(vacs) {
   }
   return [...map.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'ru'));
 }
-function renderSkills() {
+function skillItems(limit) {
   const f = $('#skillsFilter').value.trim().toLowerCase();
   const items = skillStats.filter(s => !f || s.name.toLowerCase().includes(f));
+  return limit ? items.slice(0, +$('#skillsTop').value || items.length) : items;
+}
+const pct = n => Math.round(n / (skillStats.vacs || 1) * 100);
+function renderSkills() {
+  const items = skillItems(false);
   const max = skillStats[0]?.count || 1;
-  const total = skillStats.vacs || 1;
   $('#skillsTable').innerHTML = items.length ? `<table class="skills">${items.map((s, i) => `
-    <tr data-skill="${esc(s.name)}"><td class="n">${i + 1}</td><td class="nm">${esc(s.name)}</td>
+    <tr data-skill="${esc(s.name)}" title="Показать вакансии с этим навыком"><td class="n">${i + 1}</td><td class="nm">${esc(s.name)}</td>
       <td class="bar"><span style="width:${Math.round(s.count / max * 100)}%"></span></td>
-      <td class="c">${s.count}</td><td class="p">${Math.round(s.count / total * 100)}%</td></tr>`).join('')}</table>`
-    : '<div class="empty">Нет навыков</div>';
-}
-function skillsText(sep) {
-  const top = +$('#skillsTop').value || skillStats.length;
-  const f = $('#skillsFilter').value.trim().toLowerCase();
-  const items = skillStats.filter(s => !f || s.name.toLowerCase().includes(f)).slice(0, top);
-  return sep === ', ' ? items.map(s => s.name).join(', ')
-    : items.map((s, i) => `${i + 1}. ${s.name} — ${s.count} (${Math.round(s.count / skillStats.vacs * 100)}%)`).join('\n');
-}
-async function copyText(t, what) {
-  try { await navigator.clipboard.writeText(t); alert(`Скопировано: ${what}`); }
-  catch (e) { prompt('Скопируй вручную (Ctrl+C):', t); }
+      <td class="c">${s.count}</td><td class="p">${pct(s.count)}%</td></tr>`).join('')}</table>`
+    : empty('Нет навыков');
 }
 $('#skillsBtn').onclick = () => {
-  const vacs = skillScope();
-  skillStats = computeSkills(vacs);
-  skillStats.vacs = vacs.length;
-  const noSkills = vacs.filter(v => !(v.skills || []).length).length;
-  $('#skillsTitle').textContent = `Навыки: ${skillStats.length} разных по ${vacs.length} вакансиям` + (selected.size > 1 ? ' (выделенные)' : ' (вся база)');
-  $('#skillsHint').textContent = 'Считаются «Ключевые навыки» из вакансий hh: сколько вакансий требует навык и какая это доля.' +
-    (noSkills ? ` У ${noSkills} вакансий работодатель навыки не указал.` : '');
+  if (!rows.length) return alert('Список пуст — сначала собери вакансии');
+  skillStats = computeSkills(rows);
+  skillStats.vacs = rows.length;
+  const noSkills = rows.filter(v => !(v.skills || []).length).length;
+  $('#skillsTitle').textContent = `Анализ требований: ${plural(skillStats.length, 'навык', 'навыка', 'навыков')} · вакансий в списке: ${rows.length}`;
+  $('#skillsHint').textContent = 'Считаются «Ключевые навыки» из вакансий hh: сколько вакансий просит навык и какая это доля. Нажми на навык — откроются вакансии с ним.' +
+    (noSkills ? ` Без указанных навыков вакансий: ${noSkills}.` : '');
   $('#skillsFilter').value = '';
   renderSkills();
-  $('#skills').showModal();
+  $('#skillsDlg').showModal();
 };
 $('#skillsFilter').oninput = renderSkills;
-$('#copySkillsList').onclick = () => copyText(skillsText('\n'), 'список с количеством');
-$('#copySkillsComma').onclick = () => copyText(skillsText(', '), 'навыки через запятую');
+$('#copySkillsList').onclick = async () => {
+  const t = skillItems(true).map((s, i) => `${i + 1}. ${s.name} — ${s.count} (${pct(s.count)}%)`).join('\n');
+  if (await copyText(t)) alert('Скопировано списком');
+};
+$('#copySkillsComma').onclick = async () => {
+  if (await copyText(skillItems(true).map(s => s.name).join(', '))) alert('Скопировано через запятую');
+};
 $('#skillsTable').onclick = e => {
   const tr = e.target.closest('tr[data-skill]');
   if (!tr) return;
   $('#q').value = tr.dataset.skill;
-  $('#skills').close();
+  $('#skillsDlg').close();
+  tab = 'all'; store.set('tab', tab);
   render();
 };
 
-loadRows();
+tab = ['all', 'top', 'simple', 'chats'].includes(store.get('tab')) ? store.get('tab') : 'all';
+loadAll();
 poll();

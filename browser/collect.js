@@ -152,32 +152,6 @@
             return { questions: qsList, status: qsList.length ? 'collected' : 'not_found' };
         },
 
-        // Анкета с уже открытой (отрисованной) страницы — фолбэк, когда в HTML её нет
-        liveQuestions() {
-            if (qs(SEL.alreadyResponded)) return { responded: true };
-            const qsList = parseQuestions(document);
-            return { questions: qsList, status: qsList.length ? 'collected' : 'none' };
-        },
-
-        // Список резюме и их текст
-        async resumes() {
-            const r = await load(location.origin + '/applicant/resumes');
-            if (r.captcha || r.error) return r;
-            const links = [...new Set(qsa('a[href*="/resume/"]', r.doc)
-                .map(a => a.getAttribute('href').split('?')[0])
-                .filter(h => /\/resume\/[0-9a-f]{20,}/.test(h)))];
-            const out = [];
-            for (const href of links.slice(0, 10)) {
-                const p = await load(new URL(href, location.origin).toString());
-                if (!p.doc) continue;
-                p.doc.querySelectorAll('script, style, noscript, header, footer').forEach(e => e.remove());
-                const root = qs('[data-qa="resume"]', p.doc) || qs('main', p.doc) || p.doc.body;
-                const title = text(qs('[data-qa="resume-block-title-position"]', p.doc)) || text(qs('h2', root)) || 'резюме';
-                out.push({ title, text: (root.innerText || root.textContent).replace(/\n{3,}/g, '\n\n').trim() });
-            }
-            return { items: out };
-        },
-
         // Вошёл ли пользователь
         isLoggedIn() {
             return !!(qs('[data-qa="mainmenu_applicantProfile"], [data-qa="mainmenu_myResumes"], a[href*="/applicant/resumes"]'));
