@@ -18,13 +18,13 @@ for _s in (sys.stdout, sys.stderr):  # консоль Windows (cp1251) не до
         _s.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError):
         pass
-from core import db, exchange, letter_req, top  # noqa: E402
+from core import chat_reply, db, exchange, letter_req, top  # noqa: E402
 from core.config import load_letter, load_profile, own_letter, ROOT, save_letter  # noqa: E402
 from core.pipeline import MODE_RU, Worker  # noqa: E402
 
 PORT = int(os.environ.get("PORT") or 8770)
 WEB = ROOT / "web"
-JOBS = ("open_browser", "collect", "apply", "chats")  # задачи рабочего потока, которые можно запустить из дашборда
+JOBS = ("open_browser", "collect", "apply", "chats", "chat_read")  # задачи рабочего потока, которые можно запустить из дашборда
 worker = Worker()
 
 
@@ -164,6 +164,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(total)
             if path.startswith("/api/vacancy/"):
                 return self._save_vacancy(path.rsplit("/", 1)[1], b)
+
+            # ---- чаты: ответы работодателям ----
+            if path == "/api/chats/export":
+                return self._json({"files": chat_reply.build_export(b.get("ids")), "prompt": chat_reply.prompt()})
+            if path == "/api/chats/import":
+                return self._json(chat_reply.import_replies(_texts(b)))
+            if path.startswith("/api/chat/"):  # черновик ответа: вручную из окна или ИИ-агентом
+                cid = path.rsplit("/", 1)[1]
+                if not db.chat_reply(cid, b.get("reply", ""), b.get("option", ""), b.get("by", "ты")):
+                    return self._json({"error": "Чат не найден"}, 404)
+                return self._json({"ok": True})
 
             if path == "/api/letter":
                 text = (b.get("text") or "").strip()

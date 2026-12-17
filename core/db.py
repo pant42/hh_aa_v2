@@ -65,6 +65,12 @@ _cols = {r[1] for r in _conn.execute("PRAGMA table_info(vacancies)")}
 for _c in ("letter_hint", "llm_summary"):
     if _c not in _cols:
         _conn.execute(f"ALTER TABLE vacancies ADD COLUMN {_c} TEXT")
+# Переписка открытого чата и черновик ответа (вкладка «Чаты» → «Ответ»)
+_ccols = {r[1] for r in _conn.execute("PRAGMA table_info(chats)")}
+for _c, _t in (("thread", "TEXT"), ("options", "TEXT"), ("reply", "TEXT"), ("reply_option", "TEXT"),
+               ("reply_by", "TEXT"), ("read_at", "REAL")):
+    if _c not in _ccols:
+        _conn.execute(f"ALTER TABLE chats ADD COLUMN {_c} {_t}")
 _conn.commit()
 
 
@@ -188,18 +194,44 @@ def chat_closed(chat_id: str):
 
 
 def chats_keep_only(ids) -> int:
-    """Оставить только чаты из свежего разбора hh: прочитанных и удалённых там больше нет — убрать и здесь."""
+    """Оставить только чаты из свежего разбора hh: прочитанных и удалённых там больше нет — убрать и здесь.
+    Чаты, переписку которых мы открыли (read_at), остаются: на hh они стали прочитанными, но ответ ещё готовится."""
     ids = list(ids)
     with _lock:
-        cur = _conn.execute(f"DELETE FROM chats WHERE id NOT IN ({','.join('?' * len(ids))})" if ids
-                            else "DELETE FROM chats", ids)
+        cur = _conn.execute(f"DELETE FROM chats WHERE read_at IS NULL AND id NOT IN ({','.join('?' * len(ids))})" if ids
+                            else "DELETE FROM chats WHERE read_at IS NULL", ids)
         _conn.commit()
         return cur.rowcount
 
 
 def chats_list():
     with _lock:
-        return [dict(r) for r in _conn.execute("SELECT * FROM chats ORDER BY seen_at DESC")]
+        rows = [dict(r) for r in _conn.execute("SELECT * FROM chats ORDER BY seen_at DESC")]
+    for r in rows:
+        for k in ("thread", "options"):
+            r[k] = json.loads(r[k]) if r.get(k) else []
+    return rows
+
+
+def chat_get(chat_id: str):
+    return next((c for c in chats_list() if c["id"] == str(chat_id)), None)
+
+
+def chat_thread(chat_id: str, messages: list, options: list):
+    """Переписка, прочитанная со страницы чата, и варианты ответа (кнопки в ленте)."""
+    with _lock:
+        _conn.execute("UPDATE chats SET thread=?, options=?, read_at=? WHERE id=?",
+                      (json.dumps(messages, ensure_ascii=False), json.dumps(options, ensure_ascii=False), time.time(), str(chat_id)))
+        _conn.commit()
+
+
+def chat_reply(chat_id: str, reply: str, option: str = "", by: str = "") -> bool:
+    """Черновик ответа: текст и выбранный вариант (если в чате были кнопки-варианты)."""
+    with _lock:
+        cur = _conn.execute("UPDATE chats SET reply=?, reply_option=?, reply_by=? WHERE id=?",
+                            ((reply or "").strip(), (option or "").strip(), by, str(chat_id)))
+        _conn.commit()
+        return cur.rowcount > 0
 
 
 # ---------------- банк ответов ----------------

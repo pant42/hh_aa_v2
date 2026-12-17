@@ -34,8 +34,9 @@ let tab = 'all', rows = [], picks = null, chats = [], letterTemplate = '', logAf
 const open = new Set();      // раскрытые карточки
 const details = {};          // полные данные вакансий (анкета, описание)
 const chosen = new Set();    // выбор во вкладке «Простые»
-const flash = {};
-let restOpen = false;         // раскрыта ли группа «Не вошли в топ»            // «Сохранено» под формой карточки — переживает перерисовку
+const flash = {};            // «Сохранено» под формой карточки — переживает перерисовку
+let restOpen = false;        // раскрыта ли группа «Не вошли в топ»
+let summaryOpen = false;     // раскрыт ли «Вывод нейронки»
 
 // ---------------- данные ----------------
 const byId = id => rows.find(r => r.id === id);
@@ -55,9 +56,11 @@ async function poll() {
   try {
     const s = await api('/api/state?after=' + logAfter);
     $('#busy').classList.toggle('idle', !s.task);
-    $('#busyText').textContent = !s.task ? 'свободен'
+    $('#busyText').textContent = !s.task ? ''
       : s.captcha ? 'пауза: пройди капчу в браузере' : (s.progress || `${TASK_RU[s.task] || s.task}…`);
-    $('#status').innerHTML = `браузер: ${s.browser_open ? 'открыт' : 'закрыт'} · откликов сегодня: <b>${s.applied_today}</b>`;
+    $('[data-act=stop]').hidden = !s.task;
+    $('#status').innerHTML = `<span class="st-dot ${s.browser_open ? 'on' : ''}" title="Браузер ${s.browser_open ? 'открыт' : 'закрыт'}"></span>`
+      + `браузер ${s.browser_open ? 'открыт' : 'закрыт'} <span class="st-sep">·</span> <b>${plural(s.applied_today, 'отклик', 'отклика', 'откликов')}</b> сегодня`;
     $('#confirm').hidden = !s.waiting_confirm;
     if (s.confirm_hint) $('#confirmText').textContent = s.confirm_hint;
     $('#captcha').hidden = !s.captcha;
@@ -96,20 +99,36 @@ function render() {
   for (const id of [...chosen]) if (!simple.some(r => r.id === id)) chosen.delete(id);
   $('#simpleCount').textContent = `Выбрано: ${chosen.size} из ${simple.length}`;
   $('#simpleApply').disabled = !chosen.size;
+  renderSteps();
+  syncFilters();
 
   // Карточки, в которых ты сейчас что-то вводишь, не перерисовываем — иначе пропадёт набранное
-  const keep = new Map($$('#list .vac[data-dirty]').map(el => [el.dataset.id, el]));
+  const keep = new Map($$('#list [data-dirty]').map(el => [el.dataset.id, el]));
   const y = window.scrollY;
   $('#list').innerHTML = tab === 'all' ? renderAll() : tab === 'top' ? renderTop() : tab === 'simple' ? renderSimple(simple) : renderChats();
   for (const [id, el] of keep) {
-    const now = $(`#list .vac[data-id="${CSS.escape(id)}"]`);
+    const now = $(`#list [data-id="${CSS.escape(id)}"]`);
     if (now) now.replaceWith(el);
   }
   $$('#list .vac-body').forEach(b => updateForm(b.closest('.vac')));
   window.scrollTo(0, y);
 }
 
-const empty = text => `<div class="empty">${text}</div>`;
+// Пустое состояние: короткая фраза; кнопки действий — только на своих местах (панель над списком)
+const empty = text => `<div class="empty"><div>${text}</div></div>`;
+
+// Шаги «Топ вакансий»: пройденный — с галочкой, текущий — подсвечен
+function renderSteps() {
+  const act = activePicks().map(it => byId(it.id)).filter(Boolean);
+  const open = act.filter(r => !isApplied(r));
+  const done = [act.length > 0, act.length > 0 && open.every(r => r.can_apply), act.length > 0 && !open.length];
+  const cur = done.indexOf(false);
+  $$('.stepper .step').forEach((el, i) => {
+    el.classList.toggle('done', done[i]);
+    el.classList.toggle('cur', i === cur);
+    el.querySelector('.num').textContent = done[i] ? '✓' : i + 1;
+  });
+}
 
 // Фильтры рядом с поиском: id выпадающего списка -> {значение: условие}
 const hasQuiz = r => !!(r.q_count || r.has_tests);
@@ -118,42 +137,49 @@ const FILTERS = {
   salary: { yes: r => !!r.salary_text, no: r => !r.salary_text },
   place: { remote: r => /удал/i.test(r.work_format || ''), office: r => /на месте/i.test(r.work_format || ''), hybrid: r => /гибрид/i.test(r.work_format || ''), none: r => !r.work_format },
 };
+function syncFilters() {
+  let any = !!$('#q').value.trim();
+  for (const id of Object.keys(FILTERS)) { const on = !!$('#' + id).value; $('#' + id).classList.toggle('on', on); any ||= on; }
+  $('#resetFilters').hidden = !any;
+}
 const passFilters = r => Object.entries(FILTERS).every(([id, f]) => !f[$('#' + id).value] || f[$('#' + id).value](r));
 function renderAll() {
   const q = $('#q').value.trim().toLowerCase();
   const list = rows.filter(r => passFilters(r) && (!q || [r.title, r.company, ...(r.skills || [])].join(' ').toLowerCase().includes(q)));
-  if (!rows.length) return empty('Пусто. Нажми «Браузер и вход» и войди в hh, затем вставь ссылку поиска и нажми «Собрать вакансии».');
-  return list.map(r => cardHTML(r)).join('') || empty('Ничего не найдено');
+  if (!rows.length) return empty('Вакансий пока нет. Войди в hh через «Браузер и вход», вставь ссылку поиска и нажми «Собрать»');
+  return list.length ? `<div class="cards">${list.map(r => cardHTML(r)).join('')}</div>` : empty('Ничего не найдено');
 }
 
 function renderTop() {
   const p = picks;
-  if (!rows.length) return empty('Сначала собери вакансии.');
+  if (!rows.length) return empty('Сначала собери вакансии');
   if (!p || p.error || !GROUPS.some(([g]) => (p[g] || []).length)) {
-    return empty(`${p?.error ? esc(p.error) + '<br><br>' : ''}Подборки пока нет.<br><br>
-      «Скачать для подборки» → отправь файл и промпт в чат нейронки → «Загрузить подборку».<br>
-      Или попроси ИИ-агента с доступом к папке приложения сделать подборку по <code>AGENT.md</code>.`);
+    return empty(`${p?.error ? esc(p.error) + '<br>' : ''}Подборки пока нет. Скачай файл для нейронки, отправь его в чат с промптом и загрузи ответ.
+      <span class="hint">Или попроси ИИ-агента сделать подборку по <code>AGENT.md</code></span>`);
   }
-  let html = p.summary ? `<div class="summary"><b>Вывод нейронки</b>${p.by ? ` <span class="hint">· ${esc(p.by)} · ${esc(p.generated_at || '')}</span>` : ''}<p>${esc(p.summary)}</p></div>` : '';
+  const lead = (p.summary || '').split(/(?<=[.!?])\s/)[0];
+  let html = p.summary ? `<details class="summary" ${summaryOpen ? 'open' : ''}><summary><b>Вывод нейронки</b>
+      <span class="sum-lead">${esc(lead)}</span><span class="sum-more"></span></summary>
+      <p>${esc(p.summary)}</p>${p.by ? `<div class="hint">${esc(p.by)} · ${esc(p.generated_at || '')}</div>` : ''}</details>` : '';
   for (const [g, title, hint] of GROUPS) {
     const items = (p[g] || []).filter(it => byId(it.id));
     if (!items.length) continue;
     const struck = items.filter(it => it.struck).length;
-    html += `<section class="group"><h3>${esc(title)} <span class="hint">${items.length}${struck ? ` · вычеркнуто ${struck}` : ''} · ${esc(hint)}</span></h3>
-      ${items.map((it, i) => cardHTML(byId(it.id), { pick: it, rank: i + 1 })).join('')}</section>`;
+    html += `<section class="group"><h3 title="${esc(hint)}">${esc(title)} <span class="cnt">${items.length}${struck ? ` · вычеркнуто ${struck}` : ''}</span></h3>
+      <div class="cards">${items.map((it, i) => cardHTML(byId(it.id), { pick: it, rank: i + 1 })).join('')}</div></section>`;
   }
   // Четвёртая группа: всё, что нейронка не взяла в топ (без отклика). Свёрнута, чтобы не мешать подборке
   const rest = rows.filter(r => !isApplied(r) && !pickOf(r.id));
   if (rest.length) {
-    html += `<details class="group rest" ${restOpen ? 'open' : ''}><summary><h3>Не вошли в топ <span class="hint">${rest.length} · не подходят по резюме или условиям</span></h3></summary>
-      ${rest.map(r => cardHTML(r)).join('')}</details>`;
+    html += `<details class="group rest" ${restOpen ? 'open' : ''}><summary><h3 title="Не подходят по резюме или условиям">Не вошли в топ <span class="cnt">${rest.length}</span></h3></summary>
+      <div class="cards">${rest.map(r => cardHTML(r)).join('')}</div></details>`;
   }
   return html;
 }
 
 function renderSimple(list) {
-  if (!list.length) return empty('Простых вакансий нет. Простая — без анкеты и без требования к письму, ещё без отклика и не из «Топ вакансий».');
-  return list.map(r => cardHTML(r, { select: true })).join('');
+  if (!list.length) return empty('Простых вакансий нет. Простая — без анкеты и требования к письму, ещё без отклика и не из «Топ вакансий»');
+  return `<div class="cards">${list.map(r => cardHTML(r, { select: true })).join('')}</div>`;
 }
 
 // Значки перед названием: что нужно для отклика (анкета / письмо) и статус. «Готова», простая и «нужны ответы» — без значка:
@@ -174,19 +200,32 @@ function iconsHTML(r) {
   return `<span class="icons">${out.join('')}</span>`;
 }
 
+// Зарплата коротко для тега справа: «150–180 тыс ₽ на руки»; полный текст — в подсказке
+function salaryHTML(t) {
+  if (!t) return '';
+  const num = re => { const m = t.match(re); return m ? Math.round(+m[1].replace(/\D/g, '') / 1000) : 0; };
+  const from = num(/от\s*(\d[\d\s\u00a0]*)/), to = num(/до\s*(\d[\d\s\u00a0]*)/);
+  const cur = (t.match(/[₽$€₸]/) || ['₽'])[0];
+  const range = from && to ? (from === to ? `${from}` : `${from}–${to}`) : from ? `от ${from}` : to ? `до ${to}` : '';
+  if (!range) return `<span class="pay" title="${esc(t)}">${esc(t)}</span>`;
+  const tax = /на руки/.test(t) ? 'на руки' : /до вычета/.test(t) ? 'до вычета' : '';
+  return `<span class="pay" title="${esc(t)}">${range} тыс ${cur}${tax ? `<small>${tax}</small>` : ''}</span>`;
+}
+
 function cardHTML(r, { pick = null, rank = 0, select = false } = {}) {
-  const sub = [r.company, r.salary_text || 'ЗП не указана', r.experience, r.work_format, r.area].filter(Boolean).map(esc).join(' · ');
+  const sub = [r.company, r.experience, r.work_format, r.area].filter(Boolean).map(esc).join(' · ');
   const notes = [r.llm_summary, r.status !== 'ready' && r.apply_note].filter(Boolean).map(esc).join(' · ');
   const cls = ['vac', isApplied(r) && 'done', pick?.struck && 'struck', select && chosen.has(r.id) && 'sel'].filter(Boolean).join(' ');
   const lead = select ? `<input type="checkbox" class="choose" ${chosen.has(r.id) ? 'checked' : ''} aria-label="Выбрать">`
     : rank ? `<span class="rank">${rank}</span>` : '<span></span>';
-  const side = pick ? `<button type="button" class="btn small" data-strike="${pick.struck ? 0 : 1}">${pick.struck ? 'Вернуть' : 'Вычеркнуть'}</button>` : '';
+  const side = salaryHTML(r.salary_text)
+    + (pick ? `<button type="button" class="btn ghost small" data-strike="${pick.struck ? 0 : 1}">${pick.struck ? 'Вернуть' : 'Вычеркнуть'}</button>` : '');
   return `<div class="${cls}" data-id="${esc(r.id)}">
     <div class="vac-head">
       ${lead}
       <div><div class="vac-title">${iconsHTML(r)}${esc(r.title)}</div>
         <div class="vac-sub">${sub}</div>
-        ${pick?.why ? `<div class="why">${esc(pick.why)}</div>` : ''}${pick?.risks ? `<div class="risk">Риски: ${esc(pick.risks)}</div>` : ''}
+        ${pick?.why ? `<div class="why"><i>+</i>${esc(pick.why)}</div>` : ''}${pick?.risks ? `<div class="risk"><i>−</i>${esc(pick.risks)}</div>` : ''}
         ${notes ? `<div class="vac-sub">${notes}</div>` : ''}</div>
       <div class="vac-side">${side}</div>
     </div>
@@ -197,7 +236,7 @@ function cardHTML(r, { pick = null, rank = 0, select = false } = {}) {
 function detailHTML(r) {
   const d = details[r.id];
   if (!d) { loadDetail(r.id); return '<div class="hint">загружаю…</div>'; }
-  let html = `<div class="row"><a class="btn" href="${esc(r.url)}" target="_blank" rel="noopener">Открыть на hh</a></div>`;
+  let html = `<div class="row"><a class="btn ghost small" href="${esc(r.url)}" target="_blank" rel="noopener">Открыть на hh ↗</a></div>`;
   if (r.letter_hint) html += `<div class="mailbox"><h4>Требование к сопроводительному письму</h4><div>${esc(r.letter_hint)}</div></div>`;
   if (d.skills?.length) html += `<h4>Ключевые навыки</h4><div class="chips">${d.skills.map(s => `<span class="chip">${esc(s)}</span>`).join('')}</div>`;
   if (d.requirements?.length) html += `<h4>Требования</h4><ul>${d.requirements.slice(0, 15).map(x => `<li>${esc(x)}</li>`).join('')}</ul>`;
@@ -248,7 +287,7 @@ function formHTML(d) {
     html += `<h4>Письмо для этой вакансии</h4>
       <textarea class="letter" rows="7" placeholder="Выполни требование работодателя из блока выше">${esc(own ? d.letter : letterTemplate)}</textarea>`;
   }
-  html += `<div class="row"><button type="button" class="btn" data-save>Сохранить</button>
+  html += `<div class="row"><button type="button" class="btn ghost" data-save>Сохранить</button>
     <button type="button" class="btn primary" data-apply-one>Откликнуться</button>
     <span class="hint" data-form-hint></span></div>`;
   return html;
@@ -352,6 +391,8 @@ $('#skipConfirm').onclick = () => api('/api/action', { action: 'skip_confirm' })
 // ---------------- клики по списку ----------------
 document.addEventListener('click', async e => {
   const t = e.target;
+  if (!t.closest('.menu')) $$('.menu[open]').forEach(m => m.open = false);   // клик мимо меню «⋯» — закрыть
+  if (t.closest('.menu-item')) t.closest('.menu').open = false;
   if (t.dataset.act) return api('/api/action', { action: t.dataset.act });
   if (t.dataset.tab) { tab = t.dataset.tab; store.set('tab', tab); return render(); }
   const card = t.closest('#list .vac');
@@ -400,11 +441,24 @@ document.addEventListener('change', e => {
   if (card) { card.dataset.dirty = '1'; updateForm(card); }
 });
 $('#q').oninput = render;
+$('#resetFilters').onclick = () => {
+  $('#q').value = '';
+  for (const id of Object.keys(FILTERS)) { $('#' + id).value = ''; store.set('f-' + id, ''); }
+  render();
+};
+// Журнал справа можно скрыть — вакансии займут всю ширину
+const setLog = on => { document.body.classList.toggle('log-off', !on); store.set('log', on ? '1' : '0'); };
+setLog(store.get('log') !== '0');
+$('#logBtn').onclick = () => setLog(document.body.classList.contains('log-off'));
+$('#logClose').onclick = () => setLog(false);
 for (const id of Object.keys(FILTERS)) {
   $('#' + id).value = store.get('f-' + id) || '';
   $('#' + id).onchange = () => { store.set('f-' + id, $('#' + id).value); render(); };
 }
-document.addEventListener('toggle', e => { if (e.target.classList?.contains('rest')) restOpen = e.target.open; }, true);
+document.addEventListener('toggle', e => {
+  if (e.target.classList?.contains('rest')) restOpen = e.target.open;
+  if (e.target.classList?.contains('summary')) summaryOpen = e.target.open;
+}, true);
 
 // ---------------- шаг 1: сбор ----------------
 $('#searchUrl').value = store.get('searchUrl') || '';
@@ -500,27 +554,82 @@ $('#letterSave').onclick = async () => {
 
 // ---------------- чаты ----------------
 const CHAT_KIND = { invite: 'приглашение', question: 'вопрос', unknown: 'непонятно', reject: 'отказ', auto: 'автоответ', own: 'твоё сообщение' };
+// Значок вида чата: зелёный — приглашение, фиолетовый — вопрос, жёлтый — непонятно, серые — отказ / автоответ / твоё
+const CHAT_ICO = { invite: '✓', question: '?', unknown: '…', reject: '✕', auto: '↺', own: '↗' };
+const WAITING = ['invite', 'question', 'unknown'];
+const chatHost = () => (rows[0]?.url || 'https://hh.ru/').split('/vacancy/')[0].replace(/\/$/, '');
 function chatHTML(c) {
-  const host = (rows[0]?.url || 'https://hh.ru/').split('/vacancy/')[0].replace(/\/$/, '');
-  return `<div class="chat ${c.closed_at ? 'closed' : ''}">
-    <div><span class="who">${esc(c.company)}</span> · ${esc(c.title)} <span class="badge k-${esc(c.kind)}">${esc(CHAT_KIND[c.kind] || c.kind)}</span>
-      ${c.closed_at ? '<span class="badge">прочитано</span>' : ''}</div>
-    <a class="btn small" href="${esc(host + '/chat/' + c.id)}" target="_blank" rel="noopener">Открыть чат</a>
+  const tip = `${CHAT_KIND[c.kind] || c.kind}${c.reason ? ': ' + c.reason : ''}${c.closed_at ? ' · прочитано системой' : ''}`;
+  const waiting = WAITING.includes(c.kind) && !c.closed_at;
+  return `<div class="chat ${c.closed_at ? 'closed' : ''}" data-id="${esc(c.id)}">
+    <div class="chat-head"><span class="icons">${ico('k-' + c.kind, CHAT_ICO[c.kind] || '•', tip)}</span>
+      <span class="who">${esc(c.company)}</span><span class="chat-vac">${esc(c.title)}</span></div>
+    <a class="btn ghost small" href="${esc(chatHost() + '/chat/' + c.id)}" target="_blank" rel="noopener">Открыть чат ↗</a>
     <div class="msg">${esc(c.message)}</div>
-    <div class="why-chat">${esc(c.reason || '')}</div>
+    ${waiting ? replyHTML(c) : ''}
   </div>`;
 }
+// Окно ответа: переписка (если прочитана), варианты ответа из чата, текст ответа
+function replyHTML(c) {
+  const th = c.thread || [];
+  let html = '<div class="reply">';
+  if (th.length) html += `<details class="thread"><summary>Переписка · ${plural(th.length, 'сообщение', 'сообщения', 'сообщений')}</summary>
+    ${th.map(m => `<div class="m ${m.me ? 'me' : ''}">${esc(m.text)}</div>`).join('')}</details>`;
+  if ((c.options || []).length) html += `<div class="opts"><span class="hint">Варианты ответа:</span>${c.options.map(o =>
+    `<label class="opt"><input type="radio" name="opt${esc(c.id)}" value="${esc(o)}" ${c.reply_option === o ? 'checked' : ''}><span>${esc(o)}</span></label>`).join('')}</div>`;
+  html += `<textarea rows="3" placeholder="Ответ работодателю — впиши сам или загрузи ответы нейронки">${esc(c.reply || '')}</textarea>
+    <div class="row"><button type="button" class="btn ghost small" data-chat-save>Сохранить</button>
+      <button type="button" class="btn small" data-chat-copy>Скопировать ответ</button>
+      <span class="hint" data-chat-hint>${c.reply_by ? 'черновик: ' + esc(c.reply_by) : th.length ? '' : 'переписка не прочитана — видно только последнее сообщение'}</span></div></div>`;
+  return html;
+}
 function renderChats() {
-  if (!chats.length) return empty('Чаты ещё не проверялись. Нажми «Проверить чаты»: система прочитает список и ничего не откроет.');
-  const keep = chats.filter(c => ['invite', 'question', 'unknown'].includes(c.kind) && c.unread);
+  if (!chats.length) return empty('Чаты ещё не проверялись. «Проверить чаты» прочитает список и ничего не откроет');
+  const keep = chats.filter(c => WAITING.includes(c.kind) && !c.closed_at && (c.unread || c.read_at));
   const close = chats.filter(c => ['reject', 'auto'].includes(c.kind) && !c.closed_at);
   const closed = chats.filter(c => c.closed_at).slice(0, 50);
-  const group = (title, list, none) => `<section class="group"><h3>${title} <span class="hint">${list.length}</span></h3>${list.length ? list.map(chatHTML).join('') : `<div class="hint">${none}</div>`}</section>`;
-  return group('Ждут тебя — приглашения, вопросы, непонятное', keep, 'Новых нет') +
-    group('Закрою — отказы и автоответы', close, 'Нечего закрывать') +
-    group('Уже прочитано системой', closed, '—');
+  const group = (title, list, none) => `<section class="group"><h3>${title} <span class="cnt">${list.length}</span></h3>${list.length ? `<div class="cards">${list.map(chatHTML).join('')}</div>` : `<div class="hint none">${none}</div>`}</section>`;
+  return group('Ждут ответа', keep, 'Новых нет') +
+    group('Отказы и автоответы', close, 'Нечего закрывать') +
+    group('Прочитано системой', closed, '—');
 }
 $('#chatsScan').onclick = () => api('/api/action', { action: 'chats' });
+$('#chatsRead').onclick = () => {
+  const n = chats.filter(c => WAITING.includes(c.kind) && !c.closed_at).length;
+  if (!n) return alert('Нет чатов, где ждут ответа: сначала «Проверить чаты»');
+  if (confirm(`Открыть ${plural(n, 'чат', 'чата', 'чатов')} и прочитать переписку и варианты ответа?\n\nНа hh эти чаты станут прочитанными. Ничего не пишу и не отправляю.`))
+    api('/api/action', { action: 'chat_read' });
+};
+$('#chatsExport').onclick = async () => {
+  showExport('Скачано для ответов в чатах', await api('/api/chats/export', {}), 'Нажми «Загрузить ответы» и выбери файл ответа.');
+};
+$('#chatsImport').onchange = async e => {
+  const texts = await readFiles(e.target);
+  if (!texts.length) return;
+  const r = await api('/api/chats/import', { texts });
+  alert(`Ответы загружены: ${r.saved}.` + (r.unknown ? `\nЧужих id: ${r.unknown}.` : '') +
+    (r.bad_option ? `\nВариантов не из списка чата: ${r.bad_option} — они сброшены.` : '') + '\n\nПроверь ответы в окнах под чатами.');
+  loadChats();
+};
+// Окно ответа: сохранить черновик, скопировать
+const readReply = box => ({ reply: box.querySelector('.reply textarea').value.trim(), option: box.querySelector('.opts input:checked')?.value || '' });
+document.addEventListener('click', async e => {
+  const box = e.target.closest('#list .chat');
+  if (!box) return;
+  const hint = box.querySelector('[data-chat-hint]');
+  if (e.target.dataset.chatSave !== undefined) {
+    await api('/api/chat/' + box.dataset.id, { ...readReply(box), by: 'ты' });
+    delete box.dataset.dirty;
+    hint.textContent = 'Сохранено';
+    loadChats();
+  }
+  if (e.target.dataset.chatCopy !== undefined) {
+    const { reply, option } = readReply(box);
+    if (!reply && !option) return alert('Ответ пустой');
+    if (await copyText(reply)) hint.textContent = option ? `Скопировано. В чате выбери «${option}» и вставь текст` : 'Скопировано — вставь в чат';
+  }
+});
+document.addEventListener('input', e => { const box = e.target.closest('#list .chat'); if (box) box.dataset.dirty = '1'; });
 $('#chatsClose').onclick = () => {
   const n = chats.filter(c => ['reject', 'auto'].includes(c.kind) && !c.closed_at).length;
   if (!confirm(`Открыть отказы и автоответы${n ? ` (${n} по последней проверке)` : ''}, чтобы они стали прочитанными?\n` +
@@ -556,7 +665,7 @@ function renderSkills() {
   const max = skillStats[0]?.count || 1;
   $('#skillsTable').innerHTML = items.length ? `<table class="skills">${items.map((s, i) => `
     <tr data-skill="${esc(s.name)}" title="Показать вакансии с этим навыком"><td class="n">${i + 1}</td><td class="nm">${esc(s.name)}</td>
-      <td class="bar"><span style="width:${Math.round(s.count / max * 100)}%"></span></td>
+      <td class="meter"><span style="width:${Math.round(s.count / max * 100)}%"></span></td>
       <td class="c">${s.count}</td><td class="p">${pct(s.count)}%</td></tr>`).join('')}</table>`
     : empty('Нет навыков');
 }

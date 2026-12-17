@@ -318,6 +318,47 @@ class Worker:
         self.browser.goto(chat_url)
         db.log(f"Чаты разобраны: закрыто {len(to_close)}, оставлено тебе {len(keep)}", "success")
 
+    def job_chat_read(self, ids=None):
+        """Открывает чаты «ждут тебя» и читает переписку и варианты ответа — для окна ответа во вкладке «Чаты».
+        Открытый чат hh помечает прочитанным; ничего не пишем и не отправляем."""
+        self.browser.ensure_hh()
+        page = self.browser.page
+        want = set(map(str, ids or []))
+        chats = db.chats_list()
+        todo = [c for c in chats if c["id"] in want] if want else \
+            [c for c in chats if c["kind"] in ("invite", "question", "unknown") and not c.get("closed_at")]
+        if not todo:
+            db.log("Чаты: нечего читать — сначала «Проверить чаты»", "warn")
+            return
+        dbg = DATA_DIR / "debug"
+        dbg.mkdir(parents=True, exist_ok=True)
+        got = 0
+        for n, c in enumerate(todo, 1):
+            self._check()
+            self.progress = f"Чаты: читаю переписку {n} из {len(todo)} — {(c.get('company') or '')[:50]}"
+            url = f"https://{self.browser.host}/chat/{c['id']}"
+            self.browser.goto(url)
+            for _ in range(20):
+                self._check()
+                if "captcha" in page.url or self.browser.call("() => HHCommon.isCaptchaDetected()"):
+                    self.captcha_pause(url)
+                if self.browser.call("() => HHChats.threadReady()"):
+                    break
+                page.wait_for_timeout(500)
+            page.wait_for_timeout(800)
+            t = self.browser.call("() => HHChats.thread()")
+            (dbg / f"chat_{c['id']}.html").write_text(page.content(), encoding="utf-8")  # для разбора разметки hh
+            msgs = t.get("messages") or ([{"me": False, "text": t["raw"]}] if t.get("raw") else [])
+            if not msgs and c.get("message"):
+                msgs = [{"me": False, "text": c["message"]}]
+            db.chat_thread(c["id"], msgs, t.get("options") or [])
+            got += 1
+            db.log(f"  💬 {c.get('company')}: сообщений {len(msgs)}"
+                   + (f", варианты ответа: {', '.join(t['options'][:5])}" if t.get("options") else ""))
+            self.browser.wait(random.uniform(1.5, 3.5))
+        self.browser.goto(f"https://{self.browser.host}/chat")
+        db.log(f"Чаты: переписка прочитана — {got}. Дальше «Скачать для ответов» или впиши ответ сам", "success")
+
     def _fetch_questions(self, v):
         """Анкета фоновым fetch страницы отклика (ничего не открывает и не отправляет).
         Если в HTML анкеты не видно — она соберётся при отклике."""
