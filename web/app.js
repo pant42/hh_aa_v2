@@ -23,7 +23,7 @@ const plural = (n, one, few, many) => `${n} ${n % 10 === 1 && n % 100 !== 11 ? o
 const vacN = (n, adj = '') => plural(n, adj ? `${adj}ую вакансию` : 'вакансию', adj ? `${adj}ые вакансии` : 'вакансии', adj ? `${adj}ых вакансий` : 'вакансий');
 const copyText = async t => { try { await navigator.clipboard.writeText(t); return true; } catch (e) { return false; } };
 
-const TASK_RU = { collect: 'сбор', open_browser: 'браузер', apply: 'отклики', chats: 'чаты' };
+const TASK_RU = { collect: 'сбор', open_browser: 'браузер', apply: 'отклики', chats: 'чаты', chat_read: 'чтение чатов', chat_send: 'отправка в чаты' };
 const GROUPS = [
   ['top', 'Идеально подходят', 'стек, уровень и задачи совпадают с резюме'],
   ['medium', 'Подходят средне', '1–2 расхождения'],
@@ -52,12 +52,38 @@ async function loadChats() { chats = await api('/api/chats'); render(); }
 const loadAll = () => Promise.all([loadRows(), loadTop(), loadChats()]);
 
 // ---------------- состояние и журнал ----------------
+const taskButtons = { collect: '#collectBtn', open_browser: '[data-act=open_browser]',
+  chats: '#chatsScan', chat_read: '#chatsRead', chat_send: '#chatsSend' };
+
+function showActivity(s) {
+  const waiting = s.captcha || s.waiting_confirm;
+  const message = s.offline ? 'Нет связи с приложением. Повторяю подключение…'
+    : s.captcha ? 'Пауза · Пройди проверку в браузере'
+    : s.waiting_confirm ? 'Пауза · Подтверди отклик в браузере'
+    : s.task ? s.progress || TASK_RU[s.task] || s.task : '';
+  const bar = $('#busy');
+  bar.classList.toggle('idle', !message);
+  bar.classList.toggle('waiting', !!waiting);
+  bar.classList.toggle('offline', !!s.offline);
+  if ($('#busyText').textContent !== message) $('#busyText').textContent = message;
+  const count = message.split(' — ')[0].match(/(\d+) из (\d+)/);
+  const stage = $('#stage');
+  stage.hidden = !count || !+count[2];
+  if (!stage.hidden) { stage.max = +count[2]; stage.value = +count[1]; }
+  if (!s.task && !s.offline && poll.busy) {
+    delete taskButtons.apply;
+    taskButtons.chats = '#chatsScan';
+  }
+  const active = !waiting && taskButtons[s.task];
+  $$('.processing').forEach(el => { if (!active || !el.matches(active)) el.classList.remove('processing'); });
+  if (active) $(active)?.classList.add('processing');
+  $('#collectBtn').textContent = s.task === 'collect' ? 'Сбор…' : 'Собрать';
+}
+
 async function poll() {
   try {
     const s = await api('/api/state?after=' + logAfter);
-    $('#busy').classList.toggle('idle', !s.task);
-    $('#busyText').textContent = !s.task ? ''
-      : s.captcha ? 'пауза: пройди капчу в браузере' : (s.progress || `${TASK_RU[s.task] || s.task}…`);
+    showActivity(s);
     $('[data-act=stop]').hidden = !s.task;
     $('#status').innerHTML = `<span class="st-dot ${s.browser_open ? 'on' : ''}" title="Браузер ${s.browser_open ? 'открыт' : 'закрыт'}"></span>`
       + `браузер ${s.browser_open ? 'открыт' : 'закрыт'} <span class="st-sep">·</span> <b>${plural(s.applied_today, 'отклик', 'отклика', 'откликов')}</b> сегодня`;
@@ -83,13 +109,16 @@ async function poll() {
       poll.last = Date.now();
       loadAll();
     }
-  } catch (e) { /* сервер перезапускается */ }
+  } catch (e) { showActivity({ offline: true }); $('#status').textContent = 'Нет связи'; }
   setTimeout(poll, 1500);
 }
 
 // ---------------- отрисовка ----------------
 function render() {
   const simple = simpleRows();
+  const previousScroll = $('#list .cards')?.scrollTop || 0;
+  const detailScroll = new Map($$('#list .vac-body').map(el => [el.parentElement.dataset.id, el.scrollTop]));
+  $('#list').classList.toggle('browse', tab === 'all');
   $('#c-all').textContent = rows.length || '';
   $('#c-top').textContent = activePicks().length || '';
   $('#c-simple').textContent = simple.length || '';
@@ -110,7 +139,11 @@ function render() {
     const now = $(`#list [data-id="${CSS.escape(id)}"]`);
     if (now) now.replaceWith(el);
   }
-  $$('#list .vac-body').forEach(b => updateForm(b.closest('.vac')));
+  if (previousScroll && $('#list .cards')) $('#list .cards').scrollTop = previousScroll;
+  $$('#list .vac-body').forEach(b => {
+    b.scrollTop = detailScroll.get(b.parentElement.dataset.id) || 0;
+    updateForm(b.closest('.vac'));
+  });
   window.scrollTo(0, y);
 }
 
@@ -186,18 +219,15 @@ function renderSimple(list) {
 // анкета или ✉ сами говорят, что надо заполнить
 // Подсказка по наведению — CSS-попап из data-tip
 const ico = (cls, sym, tip) => `<span class="ico ${cls}" data-tip="${esc(tip)}">${sym}</span>`;
-const STATUS_ICO = {
-  failed: ['✕', 'Ошибка отклика: подробности под названием, можно попробовать снова'],
-  applied: ['➜', 'Откликнулись: отклик отправлен, анкету можно посмотреть в карточке'],
-};
-function iconsHTML(r) {
-  const out = [];
-  if (r.q_count) out.push(ico('t-quiz', '✎', `Анкета: ${plural(r.q_count, 'вопрос', 'вопроса', 'вопросов')} перед откликом`));
-  else if (r.has_tests) out.push(ico('t-quiz', '✎', 'Анкета: есть, вопросы соберутся при отклике'));
-  if (r.letter_hint) out.push(ico('t-mail', '✉', 'Требование к письму: ' + (r.letter_hint.length > 220 ? r.letter_hint.slice(0, 220) + '…' : r.letter_hint)));
-  const st = STATUS_ICO[r.status];
-  if (st) out.push(ico('s-' + r.status, st[0], st[1]));
-  return `<span class="icons">${out.join('')}</span>`;
+function vacancyStatus(r) {
+  const [tone, label] = isApplied(r) ? ['good', 'Отклик отправлен']
+    : r.status === 'failed' ? ['bad', 'Ошибка отклика']
+    : r.status === 'responded_before' ? ['', 'Уже откликались']
+    : r.q_missing ? ['mid', 'Нужны ответы']
+    : r.can_apply ? ['good', 'Можно откликнуться']
+    : hasQuiz(r) ? ['mid', 'Анкета']
+    : r.letter_hint ? ['mid', 'Нужно письмо'] : ['', 'Без анкеты'];
+  return `<span class="vac-state ${tone}">${label}</span>`;
 }
 
 // Зарплата коротко для тега справа: «150–180 тыс ₽ на руки»; полный текст — в подсказке
@@ -215,7 +245,7 @@ function salaryHTML(t) {
 function cardHTML(r, { pick = null, rank = 0, select = false } = {}) {
   const sub = [r.company, r.experience, r.work_format, r.area].filter(Boolean).map(esc).join(' · ');
   const notes = [r.llm_summary, r.status !== 'ready' && r.apply_note].filter(Boolean).map(esc).join(' · ');
-  const cls = ['vac', isApplied(r) && 'done', pick?.struck && 'struck', select && chosen.has(r.id) && 'sel'].filter(Boolean).join(' ');
+  const cls = ['vac', open.has(r.id) && 'expanded', isApplied(r) && 'done', pick?.struck && 'struck', select && chosen.has(r.id) && 'sel'].filter(Boolean).join(' ');
   const lead = select ? `<input type="checkbox" class="choose" ${chosen.has(r.id) ? 'checked' : ''} aria-label="Выбрать">`
     : rank ? `<span class="rank">${rank}</span>` : '<span></span>';
   const side = salaryHTML(r.salary_text)
@@ -223,13 +253,13 @@ function cardHTML(r, { pick = null, rank = 0, select = false } = {}) {
   return `<div class="${cls}" data-id="${esc(r.id)}">
     <div class="vac-head">
       ${lead}
-      <div><div class="vac-title">${iconsHTML(r)}${esc(r.title)}</div>
+      <div><div class="vac-title">${esc(r.title)}</div>
         <div class="vac-sub">${sub}</div>
         ${pick?.why ? `<div class="why"><i>+</i>${esc(pick.why)}</div>` : ''}${pick?.risks ? `<div class="risk"><i>−</i>${esc(pick.risks)}</div>` : ''}
         ${notes ? `<div class="vac-sub">${notes}</div>` : ''}</div>
-      <div class="vac-side">${side}</div>
+      <div class="vac-side">${side}${vacancyStatus(r)}</div>
     </div>
-    ${open.has(r.id) ? `<div class="vac-body">${detailHTML(r)}</div>` : ''}
+    ${open.has(r.id) ? `<div class="vac-body"><div class="detail-title">${esc(r.title)}<button type="button" class="btn ghost" data-dismiss aria-label="Закрыть вакансию">✕</button></div>${detailHTML(r)}</div>` : ''}
   </div>`;
 }
 
@@ -358,7 +388,8 @@ async function saveForm(card) {
 }
 
 // ---------------- отклики ----------------
-function startApply(ids, mode, extra = {}) {
+function startApply(ids, mode, extra = {}, source = '#topApply') {
+  taskButtons.apply = source;
   return api('/api/action', { action: 'apply', ids, mode, ...extra });
 }
 const modeName = m => (m === 'auto' ? 'автоматически' : 'жму сам — «Откликнуться» в браузере нажимаешь ты');
@@ -377,7 +408,7 @@ $('#topApply').onclick = () => {
 $('#simpleApply').onclick = () => {
   const ids = [...chosen];
   if (!confirm(`Откликнуться автоматически на ${vacN(ids.length, 'прост')}?\n\nОтклик уйдёт от твоего имени с общим сопроводительным письмом.`)) return;
-  startApply(ids, 'auto', { quick: true });
+  startApply(ids, 'auto', { quick: true }, '#simpleApply');
 };
 $('#simpleAll').onclick = () => { simpleRows().forEach(r => chosen.add(r.id)); render(); };
 $('#simpleNone').onclick = () => { chosen.clear(); render(); };
@@ -420,12 +451,24 @@ document.addEventListener('click', async e => {
     const mode = $('#applyMode').value;
     const res = card.querySelector('.qa, .letter') ? await saveForm(card) : { can_apply: byId(id)?.can_apply };
     if (!res.can_apply) return alert('Сначала ответь на все вопросы анкеты' + (byId(id)?.letter_hint ? ' и напиши письмо под требование работодателя' : ''));
-    if (confirm(`Откликнуться на «${byId(id)?.title}»? Режим: ${modeName(mode)}.`)) startApply([id], mode);
+    if (confirm(`Откликнуться на «${byId(id)?.title}»? Режим: ${modeName(mode)}.`)) startApply([id], mode, {}, `[data-id="${CSS.escape(id)}"] [data-apply-one]`);
     return;
   }
-  if (t.closest('.vac-head') && !t.closest('a, button, input')) {
+  if (t.closest('[data-dismiss]') || (t.closest('.vac-head') && !t.closest('a, button, input'))) {
+    if (card.dataset.dirty && !confirm('Закрыть без сохранения изменений?')) return;
+    if (tab === 'all' && !open.has(id)) {
+      for (const other of open) {
+        const previous = document.querySelector(`#list .vac[data-id="${CSS.escape(other)}"]`);
+        if (previous?.dataset.dirty) continue;
+        open.delete(other);
+        previous?.querySelector('.vac-body')?.remove();
+        previous?.classList.remove('expanded');
+      }
+    }
     open.has(id) ? open.delete(id) : open.add(id);
     refreshCard(id);
+    const selected = document.querySelector(`#list .vac[data-id="${CSS.escape(id)}"] .vac-head`);
+    if (selected && tab === 'all') selected.scrollIntoView({block: 'nearest'});
   }
 });
 // Ввод в анкете: карточка помечается и не перерисовывается, кнопка «Откликнуться» включается по мере заполнения
@@ -448,7 +491,7 @@ $('#resetFilters').onclick = () => {
 };
 // Журнал справа можно скрыть — вакансии займут всю ширину
 const setLog = on => { document.body.classList.toggle('log-off', !on); store.set('log', on ? '1' : '0'); };
-setLog(store.get('log') !== '0');
+setLog(store.get('log') === '1');
 $('#logBtn').onclick = () => setLog(document.body.classList.contains('log-off'));
 $('#logClose').onclick = () => setLog(false);
 for (const id of Object.keys(FILTERS)) {
@@ -561,12 +604,17 @@ const chatHost = () => (rows[0]?.url || 'https://hh.ru/').split('/vacancy/')[0].
 function chatHTML(c) {
   const tip = `${CHAT_KIND[c.kind] || c.kind}${c.reason ? ': ' + c.reason : ''}${c.closed_at ? ' · прочитано системой' : ''}`;
   const waiting = WAITING.includes(c.kind) && !c.closed_at;
-  return `<div class="chat ${c.closed_at ? 'closed' : ''}" data-id="${esc(c.id)}">
-    <div class="chat-head"><span class="icons">${ico('k-' + c.kind, CHAT_ICO[c.kind] || '•', tip)}</span>
-      <span class="who">${esc(c.company)}</span><span class="chat-vac">${esc(c.title)}</span></div>
+  const when = t => new Date(t * 1000).toLocaleString('ru', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const icon = c.sent_at ? ico('k-sent', '✓', 'ответ отправлен ' + when(c.sent_at) + ' — второй раз отправлять не нужно')
+    : ico('k-' + c.kind, CHAT_ICO[c.kind] || '•', tip);
+  return `<div class="chat ${c.closed_at ? 'closed' : ''} ${c.sent_at ? 'sent' : ''}" data-id="${esc(c.id)}">
+    <div class="chat-head"><span class="icons">${icon}</span>
+      <span class="who">${esc(c.company)}</span><span class="chat-vac">${esc(c.title)}</span>
+      ${c.sent_at ? `<span class="sent-tag">Отправлено ${esc(when(c.sent_at))}</span>` : ''}</div>
     <a class="btn ghost small" href="${esc(chatHost() + '/chat/' + c.id)}" target="_blank" rel="noopener">Открыть чат ↗</a>
     <div class="msg">${esc(c.message)}</div>
-    ${waiting ? replyHTML(c) : ''}
+    ${c.sent_at ? `<div class="sent-reply"><span class="hint">Твой ответ</span><div class="m me">${esc(c.sent_text || '')}</div></div>`
+      : waiting ? replyHTML(c) : ''}
   </div>`;
 }
 // Окно ответа: переписка (если прочитана), варианты ответа из чата, текст ответа
@@ -579,17 +627,20 @@ function replyHTML(c) {
     `<label class="opt"><input type="radio" name="opt${esc(c.id)}" value="${esc(o)}" ${c.reply_option === o ? 'checked' : ''}><span>${esc(o)}</span></label>`).join('')}</div>`;
   html += `<textarea rows="3" placeholder="Ответ работодателю — впиши сам или загрузи ответы нейронки">${esc(c.reply || '')}</textarea>
     <div class="row"><button type="button" class="btn ghost small" data-chat-save>Сохранить</button>
-      <button type="button" class="btn small" data-chat-copy>Скопировать ответ</button>
+      <button type="button" class="btn ghost small" data-chat-copy>Скопировать</button>
+      <button type="button" class="btn small" data-chat-send>Отправить</button>
       <span class="hint" data-chat-hint>${c.reply_by ? 'черновик: ' + esc(c.reply_by) : th.length ? '' : 'переписка не прочитана — видно только последнее сообщение'}</span></div></div>`;
   return html;
 }
 function renderChats() {
   if (!chats.length) return empty('Чаты ещё не проверялись. «Проверить чаты» прочитает список и ничего не откроет');
-  const keep = chats.filter(c => WAITING.includes(c.kind) && !c.closed_at && (c.unread || c.read_at));
+  const keep = chats.filter(c => WAITING.includes(c.kind) && !c.closed_at && !c.sent_at && (c.unread || c.read_at));
+  const answered = chats.filter(c => c.sent_at);
   const close = chats.filter(c => ['reject', 'auto'].includes(c.kind) && !c.closed_at);
   const closed = chats.filter(c => c.closed_at).slice(0, 50);
   const group = (title, list, none) => `<section class="group"><h3>${title} <span class="cnt">${list.length}</span></h3>${list.length ? `<div class="cards">${list.map(chatHTML).join('')}</div>` : `<div class="hint none">${none}</div>`}</section>`;
   return group('Ждут ответа', keep, 'Новых нет') +
+    (answered.length ? group('Ты ответил', answered, '') : '') +
     group('Отказы и автоответы', close, 'Нечего закрывать') +
     group('Прочитано системой', closed, '—');
 }
@@ -599,6 +650,19 @@ $('#chatsRead').onclick = () => {
   if (!n) return alert('Нет чатов, где ждут ответа: сначала «Проверить чаты»');
   if (confirm(`Открыть ${plural(n, 'чат', 'чата', 'чатов')} и прочитать переписку и варианты ответа?\n\nНа hh эти чаты станут прочитанными. Ничего не пишу и не отправляю.`))
     api('/api/action', { action: 'chat_read' });
+};
+$('#chatsSend').onclick = async () => {
+  // несохранённые правки в окнах сначала сохраняем
+  for (const box of document.querySelectorAll('#list .chat[data-dirty]')) {
+    await api('/api/chat/' + box.dataset.id, { ...readReply(box), by: 'ты' });
+    delete box.dataset.dirty;
+  }
+  await loadChats();
+  const list = chats.filter(c => !c.sent_at && ((c.reply || '').trim() || (c.reply_option || '').trim()));
+  if (!list.length) return alert('Нет ответов для отправки: впиши ответ под чатом или загрузи ответы нейронки');
+  const lines = list.map(c => `• ${c.company}: ${c.reply_option ? `«${c.reply_option}» ` : ''}${(c.reply || '').slice(0, 80)}${(c.reply || '').length > 80 ? '…' : ''}`);
+  if (confirm(`Отправить ${plural(list.length, 'ответ', 'ответа', 'ответов')} в чаты hh?\n\n${lines.join('\n')}`))
+    api('/api/action', { action: 'chat_send', ids: list.map(c => c.id) });
 };
 $('#chatsExport').onclick = async () => {
   showExport('Скачано для ответов в чатах', await api('/api/chats/export', {}), 'Нажми «Загрузить ответы» и выбери файл ответа.');
@@ -623,6 +687,16 @@ document.addEventListener('click', async e => {
     hint.textContent = 'Сохранено';
     loadChats();
   }
+  if (e.target.dataset.chatSend !== undefined) {
+    const { reply, option } = readReply(box);
+    if (!reply && !option) return alert('Ответ пустой');
+    const who = box.querySelector('.who')?.textContent || 'работодатель';
+    if (!confirm(`Отправить в чат hh — ${who}?\n\n` + (option ? `Вариант: «${option}»\n` : '') + (reply ? `Текст: ${reply}` : ''))) return;
+    await api('/api/chat/' + box.dataset.id, { reply, option, by: box.dataset.dirty ? 'ты' : (chats.find(c => c.id === box.dataset.id)?.reply_by || 'ты') });
+    delete box.dataset.dirty;
+    hint.textContent = 'Отправляю… смотри журнал';
+    api('/api/action', { action: 'chat_send', ids: [box.dataset.id] });
+  }
   if (e.target.dataset.chatCopy !== undefined) {
     const { reply, option } = readReply(box);
     if (!reply && !option) return alert('Ответ пустой');
@@ -634,6 +708,7 @@ $('#chatsClose').onclick = () => {
   const n = chats.filter(c => ['reject', 'auto'].includes(c.kind) && !c.closed_at).length;
   if (!confirm(`Открыть отказы и автоответы${n ? ` (${n} по последней проверке)` : ''}, чтобы они стали прочитанными?\n` +
     'Список перед этим перечитается. Приглашения, вопросы и непонятное не трогаю.')) return;
+  taskButtons.chats = '#chatsClose';
   api('/api/action', { action: 'chats', close: true });
 };
 

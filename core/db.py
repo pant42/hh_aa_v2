@@ -68,7 +68,7 @@ for _c in ("letter_hint", "llm_summary"):
 # Переписка открытого чата и черновик ответа (вкладка «Чаты» → «Ответ»)
 _ccols = {r[1] for r in _conn.execute("PRAGMA table_info(chats)")}
 for _c, _t in (("thread", "TEXT"), ("options", "TEXT"), ("reply", "TEXT"), ("reply_option", "TEXT"),
-               ("reply_by", "TEXT"), ("read_at", "REAL")):
+               ("reply_by", "TEXT"), ("read_at", "REAL"), ("sent_at", "REAL"), ("sent_text", "TEXT")):
     if _c not in _ccols:
         _conn.execute(f"ALTER TABLE chats ADD COLUMN {_c} {_t}")
 _conn.commit()
@@ -179,7 +179,10 @@ def chat_save(c: dict):
     with _lock:
         _conn.execute(
             "INSERT INTO chats (id, url, title, company, message, color, unread, kind, reason, seen_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET url=excluded.url, title=excluded.title, "
+            "VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+            # работодатель написал после твоего ответа — чат снова ждёт ответа
+            "sent_at=CASE WHEN excluded.unread>0 AND excluded.message IS NOT chats.message THEN NULL ELSE chats.sent_at END, "
+            "url=excluded.url, title=excluded.title, "
             "company=excluded.company, message=excluded.message, color=excluded.color, unread=excluded.unread, "
             "kind=excluded.kind, reason=excluded.reason, seen_at=excluded.seen_at",
             (c["id"], c.get("url"), c.get("title"), c.get("company"), c.get("message"), c.get("color"),
@@ -232,6 +235,14 @@ def chat_reply(chat_id: str, reply: str, option: str = "", by: str = "") -> bool
                             ((reply or "").strip(), (option or "").strip(), by, str(chat_id)))
         _conn.commit()
         return cur.rowcount > 0
+
+
+def chat_sent(chat_id: str, text: str):
+    """Ответ ушёл в чат hh: запоминаем что и когда, черновик очищаем."""
+    with _lock:
+        _conn.execute("UPDATE chats SET sent_at=?, sent_text=?, reply='', reply_option='' WHERE id=?",
+                      (time.time(), text, str(chat_id)))
+        _conn.commit()
 
 
 # ---------------- банк ответов ----------------

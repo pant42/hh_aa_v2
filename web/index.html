@@ -4,21 +4,21 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>hh AutoApply</title>
-<link rel="icon" href="logo.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css">
+<link rel="icon" href="logo.svg?v=aa" type="image/svg+xml">
+<link rel="stylesheet" href="style.css?v=dark1">
 </head>
 <body>
 <header class="top">
-  <div class="brand"><img class="logo" src="logo.svg" alt="" width="26" height="26"><span class="brand-name"><span class="brand-pre">hh</span> AutoApply</span></div>
+  <div class="brand"><img class="logo" src="logo.svg?v=aa" alt="" width="26" height="26"><span class="brand-name"><span class="brand-pre">hh</span> AutoApply</span></div>
   <div class="status" id="status"></div>
   <div class="actions">
     <button type="button" class="btn ghost" data-act="open_browser" title="Откроется Chrome: войди в hh один раз, вход сохранится">Браузер и вход</button>
     <button type="button" class="btn ghost" id="letterBtn" title="Общее письмо: прикладывается к каждому отклику">Письмо</button>
     <button type="button" class="btn ghost" id="logBtn" title="Показать или скрыть журнал">Журнал</button>
-    <button type="button" class="btn danger" data-act="stop" hidden>Стоп</button>
+    <button type="button" class="btn danger" data-act="stop" hidden>Остановить</button>
   </div>
   <!-- Что сейчас происходит (сбор, отклики, чаты); пока работы нет — скрыто -->
-  <div class="busy idle" id="busy"><span class="dot"></span><span id="busyText"></span></div>
+  <div class="busy idle" role="status" id="busy"><span class="dot"></span><span id="busyText"></span><progress id="stage" aria-label="Ход текущего этапа" hidden></progress></div>
 </header>
 
 <section class="collect">
@@ -52,7 +52,7 @@
     <div class="bar" data-bar="all">
       <input id="q" type="search" placeholder="Поиск: название, компания, навык">
       <select id="kind" class="pill" title="Вид вакансии">
-        <option value="">Вид</option>
+        <option value="">Тип вакансии</option>
         <option value="plain">Без вопросов</option>
         <option value="quiz">С анкетой</option>
         <option value="mail">С требованием к письму</option>
@@ -84,8 +84,8 @@
       <div class="step" data-step="3"><span class="num">3</span>
         <div><div class="step-name">Отклик</div>
           <div class="step-acts"><select id="applyMode" class="pill" title="Можно переключить прямо во время откликов">
-              <option value="confirm">жму сам</option>
-              <option value="auto">автоматически</option>
+              <option value="confirm">С подтверждением</option>
+              <option value="auto">Автоматически</option>
             </select>
             <button type="button" class="btn primary" id="topApply">Откликнуться на все</button></div></div></div>
     </div>
@@ -99,12 +99,13 @@
     </div>
 
     <div class="bar" data-bar="chats">
-      <button type="button" class="btn primary" id="chatsScan" title="Прочитать список чатов и разложить по видам. Ничего не открывает">Проверить чаты</button>
-      <button type="button" class="btn" id="chatsClose" title="Открыть отказы и автоответы, чтобы они стали прочитанными">Закрыть отказы и автоответы</button>
+      <button type="button" class="btn" id="chatsScan" title="Прочитать список чатов и разложить по видам. Ничего не открывает">Проверить чаты</button>
+      <button type="button" class="btn primary" id="chatsClose" title="Открыть отказы и автоответы, чтобы они стали прочитанными">Закрыть отказы и автоответы</button>
       <span class="sep"></span>
       <button type="button" class="btn ghost" id="chatsRead" title="Открыть чаты «ждут ответа» и прочитать переписку и варианты ответа. На hh они станут прочитанными">Прочитать переписку</button>
       <button type="button" class="btn ghost" id="chatsExport" title="Файл с чатами и промпт для нейронки — она напишет ответы">Скачать для ответов</button>
       <label class="btn ghost file" title="Ответ нейронки, можно несколько частей сразу">Загрузить ответы<input type="file" id="chatsImport" accept=".json,.txt" multiple></label>
+      <button type="button" class="btn" id="chatsSend" title="Отправить в чаты hh все сохранённые ответы — перед отправкой покажу список">Отправить ответы</button>
     </div>
 
     <div id="list"></div>
@@ -161,6 +162,6 @@
   </form>
 </dialog>
 
-<script src="app.js"></script>
+<script src="app.js?v=dark1"></script>
 </body>
 </html>

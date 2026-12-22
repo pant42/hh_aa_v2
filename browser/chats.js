@@ -78,8 +78,64 @@
             while (p && !leaves.every(l => p.contains(l))) p = p.parentElement;
             return p;
         },
-        threadReady() { return this._leaves().length > 0; },
+        // Разметка hh (декабрь 2026): сообщение — [data-qa="chatik-chat-message-<id>"], текст — chat-bubble-text,
+        // своё — пузырь с классом *outgoing* / обёртка message-my, варианты — кнопки в пузыре работодателя.
+        _hhMessages() { return qsa('[data-qa^="chatik-chat-message-"]').filter(el => /^chatik-chat-message-\d+$/.test(el.getAttribute('data-qa'))); },
+        _HH_UI: /^(напомнить об отклике|добавить сопроводительное|показать|скрыть|ещё|еще|свернуть|развернуть)$/i,
+        threadReady() { return this._hhMessages().length > 0 || this._leaves().length > 0; },
         thread() {
+            const els = this._hhMessages();
+            if (els.length) {
+                const messages = [];
+                for (const el of els) {
+                    const text = qsa('[data-qa="chat-bubble-text"]', el).map(t => (t.innerText || t.textContent || '').trim()).filter(Boolean).join('\n');
+                    if (!text) continue;  // дата, «непрочитанные», «присоединился к чату»
+                    const me = !!el.querySelector('[class*="outgoing"], [class*="message-my"]');
+                    messages.push({ me, text });
+                }
+                // Варианты ответа работодателя — кнопки в блоке buttons-wrapper под последним сообщением.
+                // Подсказки hh («Можно без опыта?») лежат в другом блоке и сюда не попадают.
+                const last = messages[messages.length - 1];
+                const options = last && !last.me ? [...new Set(qsa('[class*="buttons-wrapper"] button')
+                    .filter(b => !b.closest(SEL.cell))
+                    .map(b => normText(b.innerText || b.textContent))
+                    .filter(t => t && t.length <= 120 && !this._HH_UI.test(t)))] : [];
+                return { messages, options, raw: '' };
+            }
+            return this._threadGeneric();
+        },
+        // ---- отправка ответа (вызывает Python: сначала вариант, потом текст) ----
+        // Кнопка-вариант под последним сообщением работодателя: нажать, если текст совпадает
+        pickOption(text) {
+            const want = normText(text).toLowerCase();
+            const b = qsa('[class*="buttons-wrapper"] button').filter(b => !b.closest(SEL.cell))
+                .find(b => normText(b.innerText || b.textContent).toLowerCase() === want);
+            if (!b || b.disabled) return false;
+            b.click();
+            return true;
+        },
+        inputReady() { return !!qs('[data-qa="chatik-message-input"] textarea'); },
+        // Кнопка «Отправить» появляется в поле ввода, когда в нём есть текст
+        clickSend() {
+            const box = qs('[data-qa="chatik-message-input"]');
+            if (!box) return false;
+            const b = qsa('button', box).find(b => {
+                const id = `${b.getAttribute('data-qa') || ''} ${b.getAttribute('aria-label') || ''} ${b.title || ''}`;
+                return /send|отправ/i.test(id) && !/upload|file|voice|record/i.test(id) && !b.disabled;
+            });
+            if (!b) return false;
+            b.click();
+            return true;
+        },
+        // Ушло ли сообщение: среди последних своих сообщений есть текст, начинающийся так же
+        sentLike(text) {
+            const key = s => normText(s).toLowerCase().slice(0, 60);
+            const want = key(text);
+            return this.thread().messages.slice(-4).some(m => m.me && key(m.text) === want);
+        },
+        lastIsMine() { const m = this.thread().messages; return !!(m.length && m[m.length - 1].me); },
+
+        _threadGeneric() {
             const leaves = this._leaves();
             const pane = this._pane(leaves);
             const mid = pane ? pane.getBoundingClientRect().left + pane.getBoundingClientRect().width / 2 : innerWidth / 2;

@@ -24,7 +24,7 @@ from core.pipeline import MODE_RU, Worker  # noqa: E402
 
 PORT = int(os.environ.get("PORT") or 8770)
 WEB = ROOT / "web"
-JOBS = ("open_browser", "collect", "apply", "chats", "chat_read")  # задачи рабочего потока, которые можно запустить из дашборда
+JOBS = ("open_browser", "collect", "apply", "chats", "chat_read", "chat_send")  # задачи рабочего потока, которые можно запустить из дашборда
 worker = Worker()
 
 

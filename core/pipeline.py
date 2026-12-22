@@ -359,6 +359,87 @@ class Worker:
         self.browser.goto(f"https://{self.browser.host}/chat")
         db.log(f"Чаты: переписка прочитана — {got}. Дальше «Скачать для ответов» или впиши ответ сам", "success")
 
+    def _open_chat(self, chat_id):
+        page = self.browser.page
+        url = f"https://{self.browser.host}/chat/{chat_id}"
+        self.browser.goto(url)
+        for _ in range(20):
+            self._check()
+            if "captcha" in page.url or self.browser.call("() => HHCommon.isCaptchaDetected()"):
+                self.captcha_pause(url)
+            if self.browser.call("() => HHChats.threadReady()") and self.browser.call("() => HHChats.inputReady()"):
+                return "ok"
+            page.wait_for_timeout(500)
+        # переписка есть, а поля ввода нет — работодатель закрыл ответы в этом чате
+        return "noinput" if self.browser.call("() => HHChats.threadReady()") else "fail"
+
+    def _wait_js(self, expr, arg=None, sec=8.0):
+        page = self.browser.page
+        for _ in range(int(sec * 2)):
+            self._check()
+            if self.browser.call(expr, arg):
+                return True
+            page.wait_for_timeout(500)
+        return False
+
+    def job_chat_send(self, ids=None):
+        """Отправляет в чаты hh сохранённые черновики: сначала вариант ответа (кнопка в чате), потом текст.
+        Каждое сообщение проверяем по ленте: отправленным считаем только то, что появилось как твоё."""
+        self.browser.ensure_hh()
+        page = self.browser.page
+        want = set(map(str, ids or []))
+        todo = [c for c in db.chats_list() if (not want or c["id"] in want) and not c.get("sent_at")
+                and ((c.get("reply") or "").strip() or (c.get("reply_option") or "").strip())]
+        if not todo:
+            db.log("Чаты: нечего отправлять — впиши ответ и нажми «Сохранить»", "warn")
+            return
+        db.log(f"Чаты: отправляю ответы — {len(todo)}", "step")
+        sent = failed = 0
+        for n, c in enumerate(todo, 1):
+            self._check()
+            who = (c.get("company") or "")[:50]
+            self.progress = f"Чаты: отправляю {n} из {len(todo)} — {who}"
+            text, opt = (c.get("reply") or "").strip(), (c.get("reply_option") or "").strip()
+            opened = self._open_chat(c["id"])
+            if opened != "ok":
+                db.log(f"  ✕ {who}: " + ("hh не даёт писать в этот чат: работодатель закрыл ответы. "
+                                         "Если там ссылка на интервью или анкету, пройди её сам" if opened == "noinput"
+                                         else "чат не открылся"), "error")
+                failed += 1
+                continue
+            page.wait_for_timeout(800)
+            done = []
+            if opt:
+                if self.browser.call("t => HHChats.pickOption(t)", opt) and \
+                        self._wait_js("t => HHChats.sentLike(t)", opt):
+                    done.append(f"вариант «{opt}»")
+                else:
+                    db.log(f"  ✕ {who}: варианта «{opt}» нет в чате или он не ушёл — текст не отправляю", "error")
+                    failed += 1
+                    continue
+                page.wait_for_timeout(1200)
+            if text:
+                box = page.locator('[data-qa="chatik-message-input"] textarea').first
+                box.click()
+                box.fill(text)
+                page.wait_for_timeout(500)
+                if not self.browser.call("() => HHChats.clickSend()"):
+                    box.press("Enter")
+                if self._wait_js("t => HHChats.sentLike(t)", text, 10):
+                    done.append("текст")
+                else:
+                    db.log(f"  ✕ {who}: текст не появился в чате — проверь чат вручную", "error")
+                    failed += 1
+                    if done:  # вариант уже ушёл — его не повторяем
+                        db.chat_reply(c["id"], text, "", c.get("reply_by") or "")
+                    continue
+            db.chat_sent(c["id"], "\n".join(x for x in (opt, text) if x))
+            sent += 1
+            db.log(f"  ✓ {who}: отправлено — {', '.join(done)}", "success")
+            self.browser.wait(random.uniform(2, 4))
+        self.browser.goto(f"https://{self.browser.host}/chat")
+        db.log(f"Чаты: отправлено {sent}" + (f", не вышло {failed}" if failed else ""), "success" if not failed else "warn")
+
     def _fetch_questions(self, v):
         """Анкета фоновым fetch страницы отклика (ничего не открывает и не отправляет).
         Если в HTML анкеты не видно — она соберётся при отклике."""
