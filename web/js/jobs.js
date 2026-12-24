@@ -2,7 +2,7 @@
 import { api, quietApi } from './api.js';
 import { appendLog, lastLogId } from './log.js';
 import { changed, loadAll, state } from './state.js';
-import { $, $$, plural } from './util.js';
+import { $, $$ } from './util.js';
 
 const POLL_MS = 1500, RELOAD_MS = 5000;
 const TASKS = {
@@ -47,10 +47,21 @@ function showActivity(server) {
   $$('[data-idle]').forEach(button => { button.disabled = !!server.task; });
 }
 
+/** «12 из 200»: сколько откликов ушло сегодня и дневной лимит из config/profile.toml. */
+function showQuota({ offline, applied_today: today, daily_limit: limit }) {
+  if (offline) return;  // пока нет связи, остаётся последнее известное число
+  const box = $('#quota'), full = today >= limit;
+  box.hidden = false;
+  box.classList.toggle('full', full);
+  $('#quotaCount').textContent = limit ? `${today} из ${limit}` : today;
+  box.dataset.tip = `Отклики, отправленные через приложение с полуночи. ${full ? 'Лимит на сегодня исчерпан, продолжить можно после полуночи'
+    : 'Когда наберётся лимит, отклики остановятся до завтра'}. Лимит меняется в config/profile.toml: daily_limit`;
+}
+
 function showStatus(server) {
   $('#browserDot').classList.toggle('on', !!server.browser_open);
-  $('#statusText').textContent = server.offline ? 'Нет связи'
-    : `Браузер ${server.browser_open ? 'открыт' : 'закрыт'} · ${plural(server.applied_today, 'отклик', 'отклика', 'откликов')} сегодня`;
+  $('#statusText').textContent = server.offline ? 'Нет связи' : `Браузер ${server.browser_open ? 'открыт' : 'закрыт'}`;
+  showQuota(server);
   $('#captcha').hidden = !server.captcha;
   $('#confirm').hidden = !server.waiting_confirm;
   $('#confirmText').textContent = server.confirm_hint || 'Всё заполнено. Проверь анкету в окне браузера и нажми там «Откликнуться».';

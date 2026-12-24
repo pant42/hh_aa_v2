@@ -1,5 +1,5 @@
 /* Дашборд HH AutoApply: тёмная тема в духе iOS, блоки в рамках.
-   Экран не прокручивается целиком: у списка, вакансии и журнала своя прокрутка. */
+   Шапка и журнал на месте, вкладка прокручивается под ними. Фильтры и открытая вакансия закреплены. */
 
 :root {
   color-scheme: dark;
@@ -7,6 +7,7 @@
   --text: #f2f2f4; --soft: #d1d1d6; --muted: #aeaeb2;
   --blue: #0a6fe0; --blue-text: #4da3ff; --green: #30d158; --red: #d51a35; --red-text: #ff6961; --orange: #ffb340; --violet: #c9a2ff;
   --busy-bg: #19382e; --busy-text: #abf4ce; --busy-line: #34795d;
+  --log-width: clamp(310px, 24vw, 440px);
   --radius: 18px; --radius-card: 13px; --radius-btn: 12px;
   --mono: "Cascadia Mono", ui-monospace, Consolas, monospace;
 }
@@ -28,7 +29,11 @@ h4 { font-size: 14px; font-weight: 600; color: var(--muted); }
 code { font: 13px var(--mono); }
 :focus-visible { outline: 3px solid var(--blue-text); outline-offset: 2px; }
 ::placeholder { color: var(--muted); opacity: 1; }
-* { scrollbar-width: thin; scrollbar-color: var(--raised) transparent; }
+/* Полоса прокрутки не заходит на скруглённые углы рамок: дорожка короче на величину скругления */
+::-webkit-scrollbar { width: 12px; }
+::-webkit-scrollbar-track { margin-block: 18px; }
+::-webkit-scrollbar-thumb { border: 3px solid transparent; border-radius: 6px; background: #48484a content-box; }
+::-webkit-scrollbar-thumb:hover { background-color: #6c6c70; }
 .hint { font-size: 14px; color: var(--muted); }
 .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .empty { margin: auto; padding: 40px 24px; max-width: 520px; text-align: center; color: var(--muted); }
@@ -86,10 +91,15 @@ input[type=file], .pick input { position: absolute; width: 1px; height: 1px; opa
 
 /* ---------- шапка, полосы, подвал ---------- */
 .top { display: flex; align-items: center; gap: 28px; }
-.brand { display: flex; align-items: center; gap: 10px; font-size: 17px; font-weight: 700; letter-spacing: -.2px; }
+.brand { flex: none; white-space: nowrap; display: flex; align-items: center; gap: 10px; font-size: 17px; font-weight: 700; letter-spacing: -.2px; }
 .brand b { color: #ff5a6e; }
 .count { color: var(--muted); font-weight: 400; }
-.links { margin-left: auto; display: flex; }
+.quota { margin-left: auto; white-space: nowrap; color: var(--muted); }
+.quota b { font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); }
+.quota.full b { color: var(--orange); }
+.links { display: flex; }
+.quota[hidden] + .links { margin-left: auto; }
+@media (max-width: 1350px) { .top { gap: 12px; } .top .tabs button { padding: 0 12px; } .quota span { display: none; } }
 .banner { margin: 0 -24px; padding: 14px 24px; font-size: 17px; font-weight: 600; text-align: center; }
 .banner.captcha, .banner.outdated { background: #d70015; color: #fff; }
 .banner.confirm { display: flex; align-items: center; justify-content: center; gap: 16px; background: #3a2c12; color: #ffd28a; }
@@ -113,12 +123,19 @@ input[type=file], .pick input { position: absolute; width: 1px; height: 1px; opa
 .shell { flex: 1; min-height: 0; display: flex; gap: 16px; }
 main { flex: 1; min-width: 0; }
 .view { height: 100%; display: flex; flex-direction: column; gap: 14px; }
-.view.scroll { overflow-y: auto; }
+.view.scroll { overflow-y: auto; container-type: size; }
+.view.scroll > * { flex: none; }
 .panel { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-.browse { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(208px, 1fr) minmax(0, 3fr) minmax(0, 3fr); grid-template-rows: minmax(0, 1fr); gap: 16px; }
-.browse.chats { grid-template-columns: minmax(0, 2fr) minmax(0, 4fr); }
-.browse .frame { min-height: 0; overflow-y: auto; }
-.foot { padding: 6px 16px 0; font-size: 13px; color: var(--muted); }
+/* Фильтры и вакансия одной ширины с журналом и без него: место закрытого журнала занимает список */
+.browse {
+  --spare: 0px; --columns: calc(100cqw - var(--spare) - 2 * 16px); --filters: max(208px, var(--columns) / 7);
+  display: grid; grid-template-columns: var(--filters) calc((var(--columns) - var(--filters)) / 2) minmax(0, 1fr); align-items: start; gap: 16px;
+}
+.shell:has(#log[hidden]) .browse { --spare: calc(var(--log-width) + 16px); }
+.pinned { position: sticky; top: 0; max-height: 100cqh; }
+.pinned .frame { min-height: 0; overflow-y: auto; }
+.browse.chats { flex: 1; min-height: 0; grid-template-columns: minmax(0, 2fr) minmax(0, 4fr); grid-template-rows: minmax(0, 1fr); align-items: stretch; }
+.browse.chats .frame { min-height: 0; overflow-y: auto; }
 .toolbar { display: flex; flex-wrap: wrap; gap: 10px; }
 .toolbar .gap { flex: 1; }
 
@@ -223,10 +240,12 @@ main { flex: 1; min-width: 0; }
 .reasons { display: flex; flex-direction: column; gap: 4px; }
 .reasons div { padding-left: 22px; text-indent: -22px; }
 .reasons b { display: inline-block; width: 22px; text-indent: 0; }
-.pick-row > .details { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 4fr); align-items: start; gap: 20px 28px; padding: 8px 14px 18px; }
+.pick-row > .details { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 4fr); align-items: start; gap: 20px 28px; max-height: 60cqh; overflow-y: auto; padding: 8px 14px 18px; }
 .pick-row > .details .block { gap: 9px; }
 .pick-row .column { display: flex; flex-direction: column; gap: 16px; }
 .pick-row .whole { grid-column: 1 / -1; }
+.pick-row .whole summary { width: fit-content; color: var(--blue-text); cursor: pointer; }
+.pick-row .whole .prose { margin-top: 10px; }
 .rest > summary { padding: 0 16px 6px; font-size: 14px; color: var(--blue-text); cursor: pointer; }
 
 /* ---------- чаты ---------- */
@@ -248,7 +267,7 @@ main { flex: 1; min-width: 0; }
 
 /* ---------- журнал: как в консоли, уровень показывает цветная точка ---------- */
 .log {
-  flex: none; width: clamp(310px, 24vw, 440px); border: 1px solid var(--line); border-radius: var(--radius); background: #0b0b0c;
+  flex: none; width: var(--log-width); border: 1px solid var(--line); border-radius: var(--radius); background: #0b0b0c;
   overflow: hidden; display: flex; flex-direction: column; font: 13px/1.5 var(--mono);
 }
 .log header { padding: 4px 6px 8px; border-bottom: 1px solid var(--field); background: var(--frame); display: grid; grid-template-columns: 1fr auto; align-items: center; }

@@ -36,7 +36,8 @@ export const readFiles = async input => {
 
 /**
  * Перерисовывает блок, только если разметка изменилась. Фокус и курсор возвращаются
- * на элемент с тем же data-key, поэтому обновление списка не мешает печатать.
+ * на элемент с тем же data-key, прокрутка — блокам с тем же data-scroll, поэтому
+ * обновление списка не мешает читать и печатать.
  */
 export function paint(element, html) {
   if (element.paintedHtml === html) return false;
@@ -44,9 +45,15 @@ export function paint(element, html) {
   const key = active?.dataset.key;
   const caret = active?.matches('textarea, input[type=text]') ? [active.selectionStart, active.selectionEnd] : null;
 
+  const scrolled = $$('[data-scroll]', element).filter(box => box.scrollTop).map(box => [box.dataset.scroll, box.scrollTop]);
+
   element.innerHTML = html;
   element.paintedHtml = html;
 
+  for (const [name, top] of scrolled) {
+    const box = $(`[data-scroll="${CSS.escape(name)}"]`, element);
+    if (box) box.scrollTop = top;
+  }
   const next = key && $(`[data-key="${CSS.escape(key)}"]`, element);
   if (next) {
     next.focus({ preventScroll: true });

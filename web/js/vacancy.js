@@ -102,14 +102,18 @@ function aboutHtml(row, full) {
     + `<div><a class="btn red-text" href="${esc(row.url)}" target="_blank" rel="noopener">Открыть на hh</a></div>`;
 }
 
-/** wide — в две колонки, для раскрытой строки «Топа». */
-export function detailsHtml(row, { wide = false } = {}) {
+/** wide — для раскрытой строки «Топа»: две колонки, описание свёрнуто, пока не задан unfolded. */
+export function detailsHtml(row, { wide = false, unfolded = false } = {}) {
   const full = detailsOf(row.id);
   if (!full) return '<p class="hint">Загружаю…</p>';
   const main = isApplied(row) ? sentHtml(full) : formHtml(row, full);
   const about = aboutHtml(row, full);
-  const description = full.description ? block('Описание', `<div class="prose">${esc(full.description)}</div>`) : '';
-  if (wide) return `<div class="column">${main}</div><div class="column">${about}</div><div class="whole">${description}</div>`;
+  const text = `<div class="prose">${esc(full.description)}</div>`;
+  if (wide) {
+    const description = full.description ? `<details class="whole" data-fold="text-${esc(row.id)}" ${unfolded ? 'open' : ''}>
+      <summary data-key="text-${esc(row.id)}">${unfolded ? 'Скрыть' : 'Показать'} описание</summary>${text}</details>` : '';
+    return `<div class="column">${main}</div><div class="column">${about}</div>${description}`;
+  }
   const facts = [row.company, row.experience, row.work_format, row.area].filter(Boolean).join(' · ');
-  return `<header><h3>${esc(row.title)}</h3><div class="hint">${esc(facts)}</div><div class="pay">${esc(row.salary_text || '')}</div></header>${main}${about}${description}`;
+  return `<header><h3>${esc(row.title)}</h3><div class="hint">${esc(facts)}</div><div class="pay">${esc(row.salary_text || '')}</div></header>${main}${about}${full.description ? block('Описание', text) : ''}`;
 }

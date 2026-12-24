@@ -9,7 +9,7 @@ import { $, $$, esc, paint, store } from './util.js';
 import { cardHtml, detailsHtml, strikeHtml } from './vacancy.js';
 
 const activeRows = () => pickedRows().filter(row => !row.struck);
-const unfolded = { summary: false, rest: false };  // раскрыты ли «Вывод нейронки» и «Не вошли в топ»
+const unfolded = new Set();  // что раскрыто: summary — «Вывод нейронки», rest — «Не вошли в топ», text-<id> — описание
 
 function rowHtml(row, pick) {
   const expanded = state.expanded.has(row.id);
@@ -18,13 +18,13 @@ function rowHtml(row, pick) {
     ${cardHtml(row, { expanded })}
     <div class="reasons">${reason('+', 'good', pick?.why)}${reason('−', 'bad', pick?.risks)}</div>
     ${strikeHtml(row)}
-    ${expanded ? `<article class="details" aria-label="${esc(row.title)}">${detailsHtml(row, { wide: true })}</article>` : ''}
+    ${expanded ? `<article class="details" data-scroll="${esc(row.id)}" aria-label="${esc(row.title)}">${detailsHtml(row, { wide: true, unfolded: unfolded.has(`text-${row.id}`) })}</article>` : ''}
   </div>`;
 }
 
 function summaryHtml({ summary, by, generated_at: when }) {
   if (!summary) return '';
-  return `<details class="frame summary" data-fold="summary" ${unfolded.summary ? 'open' : ''}><summary>Вывод нейронки</summary>
+  return `<details class="frame summary" data-fold="summary" ${unfolded.has('summary') ? 'open' : ''}><summary>Вывод нейронки</summary>
     <p>${esc(summary)}</p><div class="hint">${esc([by, when].filter(Boolean).join(' · '))}</div></details>`;
 }
 
@@ -41,8 +41,8 @@ function restHtml() {
   const picked = new Set(pickedRows());
   const rest = state.rows.filter(row => !picked.has(row) && !isApplied(row));
   if (!rest.length) return '';
-  return `<details class="rest" data-fold="rest" ${unfolded.rest ? 'open' : ''}><summary>Не вошли в топ · ${rest.length}</summary>
-    ${unfolded.rest ? `<div class="frame cards">${rest.map(row => rowHtml(row)).join('')}</div>` : ''}</details>`;
+  return `<details class="rest" data-fold="rest" ${unfolded.has('rest') ? 'open' : ''}><summary>Не вошли в топ · ${rest.length}</summary>
+    ${unfolded.has('rest') ? `<div class="frame cards">${rest.map(row => rowHtml(row)).join('')}</div>` : ''}</details>`;
 }
 
 function picksHtml() {
@@ -123,8 +123,8 @@ export function initTop() {
   };
   $('#picks').addEventListener('toggle', event => {
     const { fold } = event.target.dataset;
-    if (!fold || unfolded[fold] === event.target.open) return;
-    unfolded[fold] = event.target.open;
+    if (!fold || unfolded.has(fold) === event.target.open) return;
+    if (event.target.open) unfolded.add(fold); else unfolded.delete(fold);
     changed();
   }, true);
 }

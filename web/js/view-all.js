@@ -50,7 +50,7 @@ export function renderAll() {
 
   paint($('#list'), rows.map(row => `<div class="vacancy ${row.struck ? 'struck' : ''}" data-id="${esc(row.id)}">
     ${cardHtml(row, { selected: row === current })}${strikeHtml(row)}</div>`).join('') || `<div class="empty">${emptyText()}</div>`);
-  $('#listFoot').textContent = state.rows.length ? `Показано ${rows.length} из ${state.rows.length}` : '';
+  $('#listFoot').textContent = state.rows.length ? `· показано ${rows.length} из ${state.rows.length}` : '';
 
   const pane = $('#details');
   const switched = pane.dataset.id !== (current?.id ?? '');
@@ -60,11 +60,17 @@ export function renderAll() {
   if (switched) pane.scrollTop = 0;
 }
 
+/** Другой набор вакансий смотрят с начала. */
+function refilter() {
+  changed();
+  $('#view-all').scrollTop = 0;
+}
+
 /** Открыть список, отфильтрованный по навыку (из «Анализа требований»). */
 export function searchFor(text) {
   $('#q').value = text;
   state.tab = 'all';
-  changed();
+  refilter();
 }
 
 function collect() {
@@ -101,22 +107,22 @@ export function initAll() {
   $('#applyList').onclick = () => applyToList(visibleRows());
   $('#clearBtn').onclick = clearList;
 
-  $('#q').oninput = changed;
+  $('#q').oninput = refilter;
   for (const id of Object.keys(FILTERS)) {
     const select = $(`#${id}`);
     select.value = store.get(`f-${id}`) || '';
-    select.onchange = () => { store.set(`f-${id}`, select.value); changed(); };
+    select.onchange = () => { store.set(`f-${id}`, select.value); refilter(); };
   }
   $('#marks').onclick = event => {
     const mark = event.target.closest('[data-mark]')?.dataset.mark;
     if (!mark) return;
     if (!marksOn.delete(mark)) marksOn.add(mark);
-    changed();
+    refilter();
   };
   $('#resetFilters').onclick = () => {
     $('#q').value = '';
     marksOn.clear();
     for (const id of Object.keys(FILTERS)) { $(`#${id}`).value = ''; store.set(`f-${id}`, ''); }
-    changed();
+    refilter();
   };
 }
