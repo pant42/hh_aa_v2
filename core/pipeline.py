@@ -13,6 +13,7 @@ from . import chats as chat_rules
 from . import db, exchange, letter_req
 from .browser import Browser
 from .config import DATA_DIR, load_letter, load_profile
+from .exchange import is_empty
 
 MODE_RU = {"confirm": "жму сам", "auto": "автоматически"}
 NDFL = 0.87  # «до вычета налогов» -> на руки
@@ -83,46 +84,15 @@ class Worker:
     def job_collect(self, url: str, pages: int = 10):
         """Сбор по ссылке поиска hh: выдача → страницы новых вакансий → вопросы анкеты."""
         s = load_profile()["search"]
-        host = urlsplit(url).hostname or s.get("host", "hh.ru")
-        sources = [(url, url)]
-        self.browser.open(host)
-        self.browser.host = host
+        self.browser.host = urlsplit(url).hostname or s.get("host", "hh.ru")
         self.browser.ensure_hh()
         if not self.browser.logged_in():
             db.log("Похоже, ты не вошёл в hh — сбор пойдёт, но анкеты и отклики будут недоступны", "warn")
         delay = s.get("step_delay_ms", 1500) / 1000
-        pages = int(pages or 10)
         known = db.known_ids()
-        found: dict[str, dict] = {}
-        for label, base in sources:
-            start = int(parse_qs(urlsplit(base).query).get("page", ["0"])[0] or 0)
-            for page in range(start, start + pages):
-                self._check()
-                self.progress = f"Сбор: читаю выдачу, страница {page + 1} из {start + pages}"
-                page_url = _with_page(base, page)
-                r = self.browser.call("u => HHCollect.searchPage(u)", page_url)
-                while r.get("captcha"):
-                    self.captcha_pause(page_url)
-                    self.browser.ensure_hh()
-                    r = self.browser.call("u => HHCollect.searchPage(u)", page_url)
-                if r.get("error"):
-                    db.log(f"Выдача стр. {page + 1}: {r['error']}", "warn")
-                items = r.get("items") or []
-                if page == start and r.get("header"):
-                    db.log(r["header"], "step")  # «Найдено 17 вакансий «...»»
-                if not items and page == start:
-                    # Первая же страница пустая в HTML — один раз читаем отрисованную выдачу в браузере
-                    items = self._live_search(page_url)
-                    if items is None:
-                        return
-                fresh = [it for it in items if it["id"] not in found]
-                for it in fresh:
-                    it["query"] = label[:200]
-                    found[it["id"]] = it
-                db.log(f"Выдача стр. {page + 1}: {len(items)} вакансий")
-                if not fresh:  # пустая страница или hh повторил последнюю — дальше выдачи нет
-                    break
-                self.browser.wait(delay)
+        found = self._read_search(url, int(pages or 10), delay)
+        if found is None:
+            return
 
         # Даты и число откликов есть уже в выдаче: история и метки обновляются и у вакансий, собранных раньше
         db.see_vacancies([{**it, "company": it.get("company"), "description": None} for it in found.values()])
@@ -131,67 +101,95 @@ class Worker:
         new = [it for it in found.values() if it["id"] not in known and not it["responded"]]
         for it in found.values():
             if it["responded"] and it["id"] not in known:
-                db.upsert_vacancy({"id": it["id"], "url": it["url"], "title": it["title"], "status": "responded_before",
-                                   "collected_at": time.time()})
+                self._save_responded(it)
         responded = sum(1 for it in found.values() if it["responded"])
         db.log(f"Всего в выдаче {len(found)}: с пометкой «вы откликались» {responded} (их страницы не загружаю), "
                f"уже есть в базе {len(found) - responded - len(new)}, новых {len(new)} — загружаю их страницы", "step")
 
-        added = on_page = failed = 0  # на странице вакансии отклик тоже проверяется — второй слой
+        count = {"added": 0, "responded": 0, "failed": 0}  # отклик проверяется и на странице вакансии — второй слой
         for i, it in enumerate(new, 1):
             self._check()
             self.progress = f"Сбор: загружаю вакансию {i} из {len(new)} — {it['title'][:70]}"
-            r = self.browser.call("([id, u]) => HHCollect.vacancy(id, u)", [it["id"], it["url"]])
-            while r.get("captcha"):
-                self.captcha_pause(it["url"])
-                self.browser.ensure_hh()
-                r = self.browser.call("([id, u]) => HHCollect.vacancy(id, u)", [it["id"], it["url"]])
-            if r.get("responded"):
-                db.upsert_vacancy({"id": it["id"], "url": it["url"], "title": it["title"], "status": "responded_before",
-                                   "collected_at": time.time()})
-                on_page += 1
-                continue
-            if not r.get("data"):
-                db.log(f"  {it['title']}: {r.get('error')}", "warn")
-                failed += 1
-                continue
-            v = r["data"]
-            fresh = {k: v.pop(k, None) or it.get(k) for k in ("created_at", "published_at", "responses")}
-            full = v.get("description") or ""
-            v["letter_hint"] = letter_req.detect(full)  # «напишите в письме слово …» часто в самом конце
-            v["description"] = full[:db.DESC_MAX]
-            if v["letter_hint"]:
-                db.log(f"  ✉ {v.get('title')}: требование к письму — {v['letter_hint'][:120]}", "warn")
-            v["salary_from_net"], v["salary_to_net"] = parse_salary(v.get("salary_text"))
-            v.update({"search_query": it["query"], "collected_at": time.time(), "title": v["title"] or it["title"]})
-            # Анкету берём сразу, чтобы видеть простые вакансии и выгружать вопросы для нейронки
-            if v.get("has_tests") is not False:
+            res = self._collect_one(it, delay)
+            count[res] += 1
+            if res == "added":
                 self.browser.wait(delay)
-                while True:
-                    try:
-                        qs_, qst = self._fetch_questions(v)
-                        break
-                    except RuntimeError:  # капча на странице отклика
-                        self.captcha_pause(f"https://{self.browser.host}/applicant/vacancy_response?vacancyId={v['id']}")
-                        self.browser.ensure_hh()
-                if qst == "responded":
-                    v["status"] = "responded_before"
-                v["questions"], v["questions_status"] = _from_bank(qs_) or None, qst
-            if v.get("status") != "responded_before":
-                v["status"], v["apply_note"] = exchange.readiness(v)
-            db.upsert_vacancy(v)
-            db.see_vacancies([{**v, **fresh}])
-            if v.get("status") == "responded_before":
-                on_page += 1
-            else:
-                added += 1
-            self.browser.wait(delay)
-        db.log(f"Сбор закончен: во «Все вакансии» +{added}; оказались с откликом (видно на странице вакансии) {on_page}"
-               + (f"; не загрузились {failed}" if failed else ""), "success")
-        if on_page and not responded:
+        db.log(f"Сбор закончен: во «Все вакансии» +{count['added']}; оказались с откликом (видно на странице вакансии) "
+               f"{count['responded']}" + (f"; не загрузились {count['failed']}" if count["failed"] else ""), "success")
+        if count["responded"] and not responded:
             # На карточках выдачи пометки не нашлось, а на страницах вакансий отклик есть — hh поменял разметку карточек
-            db.log(f"⚠ На карточках выдачи пометка отклика не распознаётся (0), а на страницах вакансий нашлось {on_page}. "
+            db.log(f"⚠ На карточках выдачи пометка отклика не распознаётся (0), а на страницах вакансий нашлось {count['responded']}. "
                    "Это лишние запросы к hh — пришли HTML карточки вакансии с откликом, поправлю распознавание", "warn")
+
+    def _call_hh(self, js, arg, url):
+        """Фоновый запрос к hh. Капча — пауза, пока ты её не пройдёшь, и тот же запрос ещё раз."""
+        while (r := self.browser.call(js, arg)).get("captcha"):
+            self.captcha_pause(url)
+            self.browser.ensure_hh()
+        return r
+
+    def _read_search(self, url, pages, delay):
+        """Страницы выдачи -> {id: карточка}. None — выдача не открылась (причина уже в журнале)."""
+        found: dict[str, dict] = {}
+        start = int(parse_qs(urlsplit(url).query).get("page", ["0"])[0] or 0)
+        for page in range(start, start + pages):
+            self._check()
+            self.progress = f"Сбор: читаю выдачу, страница {page + 1} из {start + pages}"
+            page_url = _with_page(url, page)
+            r = self._call_hh("u => HHCollect.searchPage(u)", page_url, page_url)
+            if r.get("error"):
+                db.log(f"Выдача стр. {page + 1}: {r['error']}", "warn")
+            items = r.get("items") or []
+            if page == start and r.get("header"):
+                db.log(r["header"], "step")  # «Найдено 17 вакансий «...»»
+            if not items and page == start:
+                # Первая же страница пустая в HTML — один раз читаем отрисованную выдачу в браузере
+                items = self._live_search(page_url)
+                if items is None:
+                    return None
+            fresh = [it for it in items if it["id"] not in found]
+            found.update((it["id"], {**it, "query": url[:200]}) for it in fresh)
+            db.log(f"Выдача стр. {page + 1}: {len(items)} вакансий")
+            if not fresh:  # пустая страница или hh повторил последнюю — дальше выдачи нет
+                break
+            self.browser.wait(delay)
+        return found
+
+    @staticmethod
+    def _save_responded(it):
+        db.upsert_vacancy({"id": it["id"], "url": it["url"], "title": it["title"], "status": "responded_before",
+                           "collected_at": time.time()})
+
+    def _collect_one(self, it, delay) -> str:
+        """Страница вакансии и её анкета -> в базу. Возвращает added / responded / failed."""
+        r = self._call_hh("([id, u]) => HHCollect.vacancy(id, u)", [it["id"], it["url"]], it["url"])
+        if r.get("responded"):
+            self._save_responded(it)
+            return "responded"
+        if not r.get("data"):
+            db.log(f"  {it['title']}: {r.get('error')}", "warn")
+            return "failed"
+        v = r["data"]
+        fresh = {k: v.pop(k, None) or it.get(k) for k in ("created_at", "published_at", "responses")}
+        full = v.get("description") or ""
+        v["letter_hint"] = letter_req.detect(full)  # «напишите в письме слово …» часто в самом конце
+        v["description"] = full[:db.DESC_MAX]
+        if v["letter_hint"]:
+            db.log(f"  ✉ {v.get('title')}: требование к письму — {v['letter_hint'][:120]}", "warn")
+        v["salary_from_net"], v["salary_to_net"] = parse_salary(v.get("salary_text"))
+        v.update({"search_query": it["query"], "collected_at": time.time(), "title": v["title"] or it["title"]})
+        # Анкету берём сразу, чтобы видеть простые вакансии и выгружать вопросы для нейронки
+        if v.get("has_tests") is not False:
+            self.browser.wait(delay)
+            questions, state = self._fetch_questions(v)
+            if state == "responded":
+                v["status"] = "responded_before"
+            v["questions"], v["questions_status"] = _from_bank(questions) or None, state
+        if v.get("status") != "responded_before":
+            v["status"], v["apply_note"] = exchange.readiness(v)
+        db.upsert_vacancy(v)
+        db.see_vacancies([{**v, **fresh}])
+        return "responded" if v["status"] == "responded_before" else "added"
 
     def _live_search(self, url):
         tab = self.browser.new_tab()
@@ -245,6 +243,11 @@ class Worker:
         finally:
             self.captcha = False
 
+    def _pause_on_captcha(self, url):
+        """Открытая страница показала капчу — ждём, пока ты её пройдёшь."""
+        if "captcha" in self.browser.page.url or self.browser.call("() => HHCommon.isCaptchaDetected()"):
+            self.captcha_pause(url)
+
     # ---------------- чаты ----------------
     def job_chats(self, close: bool = False, limit: int = 500):
         """Читает непрочитанные чаты и раскладывает: отказы/автоответы — закрыть, приглашения/вопросы — оставить.
@@ -256,8 +259,7 @@ class Worker:
         self.browser.goto(chat_url)
         for _ in range(30):  # ждём, пока отрисуется список
             self._check()
-            if "captcha" in page.url or self.browser.call("() => HHCommon.isCaptchaDetected()"):
-                self.captcha_pause(chat_url)
+            self._pause_on_captcha(chat_url)
             if self.browser.call("() => HHChats.ready()"):
                 break
             page.wait_for_timeout(500)
@@ -299,7 +301,7 @@ class Worker:
             if gone:
                 db.log(f"Чаты: убрал {gone} старых — на hh они уже прочитаны или удалены")
         to_close = [c for c in unread if c["kind"] in chat_rules.CLOSE_KINDS]
-        keep = [c for c in unread if c["kind"] in ("invite", "question", "unknown")]
+        keep = [c for c in unread if c["kind"] in chat_rules.WAIT_KINDS]
         db.log(f"Чатов в списке {len(found)}, непрочитанных {len(unread)}: закрыть {len(to_close)} "
                f"(отказы {len(groups.get('reject', []))}, автоответы {len(groups.get('auto', []))}), "
                f"оставить тебе {len(keep)} (приглашения {len(groups.get('invite', []))}, вопросы "
@@ -316,8 +318,7 @@ class Worker:
             url = f"https://{self.browser.host}/chat/{c['id']}"
             self.browser.goto(url)  # открытие чата помечает его прочитанным
             page.wait_for_timeout(1500)
-            if "captcha" in page.url or self.browser.call("() => HHCommon.isCaptchaDetected()"):
-                self.captcha_pause(url)
+            self._pause_on_captcha(url)
             db.chat_closed(c["id"])
             db.log(f"  ✓ {c['company']}: {chat_rules.KIND_RU[c['kind']]} — прочитано")
             self.browser.wait(random.uniform(2, 5))
@@ -332,52 +333,42 @@ class Worker:
         want = set(map(str, ids or []))
         chats = db.chats_list()
         todo = [c for c in chats if c["id"] in want] if want else \
-            [c for c in chats if c["kind"] in ("invite", "question", "unknown") and not c.get("closed_at")]
+            [c for c in chats if c["kind"] in chat_rules.WAIT_KINDS and not c.get("closed_at")]
         if not todo:
             db.log("Чаты: нечего читать — сначала «Проверить чаты»", "warn")
             return
-        dbg = DATA_DIR / "debug"
-        dbg.mkdir(parents=True, exist_ok=True)
-        got = 0
         for n, c in enumerate(todo, 1):
             self._check()
             self.progress = f"Чаты: читаю переписку {n} из {len(todo)} — {(c.get('company') or '')[:50]}"
-            url = f"https://{self.browser.host}/chat/{c['id']}"
-            self.browser.goto(url)
-            for _ in range(20):
-                self._check()
-                if "captcha" in page.url or self.browser.call("() => HHCommon.isCaptchaDetected()"):
-                    self.captcha_pause(url)
-                if self.browser.call("() => HHChats.threadReady()"):
-                    break
-                page.wait_for_timeout(500)
+            self._open_chat(c["id"])
             page.wait_for_timeout(800)
             t = self.browser.call("() => HHChats.thread()")
-            (dbg / f"chat_{c['id']}.html").write_text(page.content(), encoding="utf-8")  # для разбора разметки hh
+            if not t.get("messages"):  # разметка hh изменилась — страница нужна, чтобы поправить разбор
+                self._save_debug(f"chat_{c['id']}.html", page.content())
             msgs = t.get("messages") or ([{"me": False, "text": t["raw"]}] if t.get("raw") else [])
             if not msgs and c.get("message"):
                 msgs = [{"me": False, "text": c["message"]}]
             db.chat_thread(c["id"], msgs, t.get("options") or [])
-            got += 1
             db.log(f"  💬 {c.get('company')}: сообщений {len(msgs)}"
                    + (f", варианты ответа: {', '.join(t['options'][:5])}" if t.get("options") else ""))
             self.browser.wait(random.uniform(1.5, 3.5))
         self.browser.goto(f"https://{self.browser.host}/chat")
-        db.log(f"Чаты: переписка прочитана — {got}. Дальше «Скачать для ответов» или впиши ответ сам", "success")
+        db.log(f"Чаты: переписка прочитана — {len(todo)}. Дальше «Скачать для ответов» или впиши ответ сам", "success")
 
-    def _open_chat(self, chat_id):
+    def _open_chat(self, chat_id, to_write=False):
+        """Открывает чат и ждёт переписку, а для отправки — ещё и поле ввода -> ok / noinput / fail."""
         page = self.browser.page
         url = f"https://{self.browser.host}/chat/{chat_id}"
         self.browser.goto(url)
         for _ in range(20):
             self._check()
-            if "captcha" in page.url or self.browser.call("() => HHCommon.isCaptchaDetected()"):
-                self.captcha_pause(url)
-            if self.browser.call("() => HHChats.threadReady()") and self.browser.call("() => HHChats.inputReady()"):
+            self._pause_on_captcha(url)
+            if self.browser.call("() => HHChats.threadReady()") and (
+                    not to_write or self.browser.call("() => HHChats.inputReady()")):
                 return "ok"
             page.wait_for_timeout(500)
         # переписка есть, а поля ввода нет — работодатель закрыл ответы в этом чате
-        return "noinput" if self.browser.call("() => HHChats.threadReady()") else "fail"
+        return "noinput" if to_write and self.browser.call("() => HHChats.threadReady()") else "fail"
 
     def _wait_js(self, expr, arg=None, sec=8.0):
         page = self.browser.page
@@ -406,7 +397,7 @@ class Worker:
             who = (c.get("company") or "")[:50]
             self.progress = f"Чаты: отправляю {n} из {len(todo)} — {who}"
             text, opt = (c.get("reply") or "").strip(), (c.get("reply_option") or "").strip()
-            opened = self._open_chat(c["id"])
+            opened = self._open_chat(c["id"], to_write=True)
             if opened != "ok":
                 db.log(f"  ✕ {who}: " + ("hh не даёт писать в этот чат: работодатель закрыл ответы. "
                                          "Если там ссылка на интервью или анкету, пройди её сам" if opened == "noinput"
@@ -449,18 +440,19 @@ class Worker:
     def _fetch_questions(self, v):
         """Анкета фоновым fetch страницы отклика (ничего не открывает и не отправляет).
         Если в HTML анкеты не видно — она соберётся при отклике."""
-        r = self.browser.call("id => HHCollect.questions(id)", v["id"])
+        r = self._call_hh("id => HHCollect.questions(id)", v["id"],
+                          f"https://{self.browser.host}/applicant/vacancy_response?vacancyId={v['id']}")
         if r.get("responded"):
             return [], "responded"
-        if r.get("captcha"):
-            raise RuntimeError("Капча — пройди её в окне браузера")
         if r.get("status") == "collected" or v.get("has_tests") is False:
             return r.get("questions") or [], r.get("status") or "none"
         return [], "not_found" if v.get("has_tests") else "none"
 
     # ---------------- отклик ----------------
-    def job_apply(self, ids, mode=None, quick=False):
-        """Отклики по списку. quick=True — «Простые»: быстрый отклик (без формы) жмём сами и в режиме «автоматически»."""
+    def job_apply(self, ids, mode=None, quick=False, any_letter=False):
+        """Отклики по списку.
+        quick — быстрый отклик (без формы) жмём сами и в режиме «автоматически»;
+        any_letter — письмо уходит, даже если не выполняет требование работодателя (кандидат предупреждён)."""
         ap = {**load_profile()["apply"]}
         if quick:
             ap["quick_in_auto"] = True
@@ -475,16 +467,19 @@ class Worker:
                 db.log("Дневной лимит откликов исчерпан", "warn")
                 return
             v = db.get_vacancy(vid)
-            if not v or v["status"] in db.SENT_STATUSES:
+            if not v or v["status"] in db.SENT_STATUSES or v.get("struck"):
                 continue
             self.progress = f"Отклик {n} из {len(ids)} — {(v.get('title') or '')[:60]} ({(v.get('company') or '')[:40]})"
             db.log(f"Отклик: {v['title']} — {v['company']}", "step")
-            status, note = exchange.readiness(v)
+            status, note = exchange.readiness(v, any_letter)
             if status != "ready":
                 # Без ответов или без кодового слова отклик не уйдёт / его отсеют — сначала дозаполнить
                 db.update_vacancy(vid, status=status, apply_note=note)
                 db.log(f"  Пропущено: {note}", "warn")
                 continue
+            if exchange.letter_state(v) in ("default", "incomplete"):
+                which = "письмом по умолчанию" if exchange.letter_state(v) == "default" else "твоим письмом"
+                db.log(f"  Отправляю с {which}: требование к письму не выполнено", "warn")
             result = self._apply_one(v, mode, ap)
             for _ in range(3):  # капча — ждём, пока пройдёшь, и повторяем эту же вакансию
                 if result.get("status") != "captcha":
@@ -554,12 +549,6 @@ class Worker:
         for line in result.get("logs", [])[-6:]:
             print("   ", line)
         timeout = ap.get("confirm_timeout_s", 600)
-        if result.get("status") == "ready":
-            res = self._wait_user_submit(v, timeout)
-            if res.get("status") == "sent" and result.get("letter") == "none":
-                # В форме не было поля для письма — прикладываем после отклика (отправляешь ты)
-                res["reason"] = f"{res.get('reason', 'Отправлено')} · {self._letter_step(v, payload['letter'], timeout)}"
-            return res
         if result.get("status") == "quick_wait":
             q = self._wait_quick(v, payload["letter"], timeout)
             if q.get("status") != "navigating":
@@ -571,11 +560,12 @@ class Worker:
                     break
                 except PWError:
                     page.wait_for_load_state("domcontentloaded")
-            if result.get("status") == "ready":
-                res = self._wait_user_submit(v, timeout)
-                if res.get("status") == "sent" and result.get("letter") == "none":
-                    res["reason"] = f"{res.get('reason', 'Отправлено')} · {self._letter_step(v, payload['letter'], timeout)}"
-                return res
+        if result.get("status") == "ready":
+            res = self._wait_user_submit(v, timeout)
+            if res.get("status") == "sent" and result.get("letter") == "none":
+                # В форме не было поля для письма — прикладываем после отклика (отправляешь ты)
+                res["reason"] = f"{res.get('reason', 'Отправлено')} · {self._letter_step(v, payload['letter'], timeout)}"
+            return res
         return result
 
     def _wait_quick(self, v, letter, timeout):
@@ -611,12 +601,15 @@ class Worker:
         return {"status": "sent", "reason": f"Быстрый отклик (нажал ты) · {self._letter_step(v, letter, timeout)}"}
 
     @staticmethod
-    def _save_snapshot(v, html):
-        """HTML страницы, где письмо не приложилось — чтобы поправить поиск кнопки/поля под новую вёрстку hh."""
+    def _save_debug(name, html):
         d = DATA_DIR / "debug"
         d.mkdir(parents=True, exist_ok=True)
-        (d / f"letter_{v['id']}.html").write_text(html or "", encoding="utf-8")
-        db.log(f"  Страница сохранена для разбора: data/debug/letter_{v['id']}.html", "info")
+        (d / name).write_text(html, encoding="utf-8")
+        db.log(f"  Страница сохранена для разбора: data/debug/{name}")
+
+    def _save_snapshot(self, v, html):
+        """HTML страницы, где письмо не приложилось — чтобы поправить поиск кнопки/поля под новую вёрстку hh."""
+        self._save_debug(f"letter_{v['id']}.html", html or "")
 
     def _letter_step(self, v, letter, timeout):
         """Письмо после отклика: открыть поле, вставить текст, ждать, пока ты нажмёшь «Отправить». -> итог для пометки."""
@@ -696,8 +689,9 @@ class Worker:
     @staticmethod
     def _remember_answers(v):
         for q in v.get("questions") or []:
-            if not _empty(q.get("answer")):
+            if not is_empty(q.get("answer")):
                 db.bank_put(q["question"], q.get("type", ""), q.get("options"), q["answer"], q.get("answer_source", "отклик"))
+
 
 def _with_page(url: str, page: int) -> str:
     parts = urlsplit(url)
@@ -708,14 +702,10 @@ def _with_page(url: str, page: int) -> str:
     return urlunsplit(parts._replace(query=urlencode(q, doseq=True)))
 
 
-def _empty(a) -> bool:
-    return a in ("", None, []) or (isinstance(a, dict) and not str(a.get("text", "")).strip())
-
-
 def _from_bank(questions):
     """Подставляет ответы, которые ты уже давал на такие же вопросы."""
     for q in questions or []:
-        if _empty(q.get("answer")):
+        if is_empty(q.get("answer")):
             saved = db.bank_get(q["question"], q.get("type", ""), q.get("options"))
             if saved is not None:
                 q["answer"], q["answer_source"] = saved, "банк"
@@ -741,15 +731,10 @@ def parse_salary(text: str):
 
 
 def _merge_questions(old, new):
+    """Вопросы со страницы отклика: ответы — из прежней анкеты, а чего там нет — из банка."""
     known = {q["question"]: q for q in old}
-    out = []
     for q in new:
         prev = known.get(q["question"])
-        if prev and not _empty(prev.get("answer")):
-            q["answer"] = prev["answer"]
-        elif _empty(q.get("answer")):
-            saved = db.bank_get(q["question"], q.get("type", ""), q.get("options"))
-            if saved is not None:
-                q["answer"] = saved
-        out.append(q)
-    return out
+        if prev and not is_empty(prev.get("answer")):
+            q.update({k: prev[k] for k in ("answer", "answer_source") if k in prev})
+    return _from_bank(new)

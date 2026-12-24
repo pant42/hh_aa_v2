@@ -70,7 +70,7 @@ class Browser:
         last = None
         for channel in ("chrome", "msedge", None):  # установленный Chrome, иначе Edge, иначе Chromium Playwright
             try:
-                self.ctx = self._pw.chromium.launch_persistent_context(channel=channel, **args) if channel                     else self._pw.chromium.launch_persistent_context(**args)
+                self.ctx = self._pw.chromium.launch_persistent_context(channel=channel, **args)
                 break
             except PWError as e:
                 last = e

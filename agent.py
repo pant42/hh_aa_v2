@@ -32,8 +32,8 @@ if __name__ == "__main__":
         p = top.picks_with_vacancies()
         if not p:
             print("Подборки пока нет")
-        for g, n in top.GROUPS.items():
-            print(f"\n== {g} ({len(p.get(g) or [])} из {n})")
+        for g in top.GROUPS:
+            print(f"\n== {g} ({len(p.get(g) or [])})")
             for it in p.get(g) or []:
                 v = it["vacancy"]
                 print(f"  {v['title']} — {v['company']} | {v['salary']} | {it['why']}")

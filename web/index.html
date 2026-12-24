@@ -4,166 +4,222 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>hh AutoApply</title>
-<link rel="icon" href="logo.svg?v=aa" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=mail2">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="js/main.js"></script>
 </head>
 <body>
+
+<!-- Значки: <svg class="icon"><use href="#i-..."></use></svg> -->
+<svg hidden>
+  <symbol id="i-collect" viewBox="0 0 24 24"><path d="M12 3v11M7.5 10l4.5 4.5 4.5-4.5M4 15v5h16v-5"/></symbol>
+  <symbol id="i-apply" viewBox="0 0 24 24"><path d="M12 20V4M5 11l7-7 7 7"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></symbol>
+  <symbol id="i-cross" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 6L4 11l5 5M4 11h10a5.5 5.5 0 0 1 0 11h-3"/></symbol>
+  <symbol id="i-mail" viewBox="0 0 24 24"><path d="M3 5.5h18v13H3zM3.5 6.5l8.5 6.5 8.5-6.5"/></symbol>
+  <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M4 20l1-4.5L16.5 4l3.5 3.5L8.5 19zM14 6.5l3.5 3.5"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+</svg>
+
 <header class="top">
-  <div class="brand"><img class="logo" src="logo.svg?v=aa" alt="" width="26" height="26"><span class="brand-name"><span class="brand-pre">hh</span> AutoApply</span></div>
-  <div class="status" id="status"></div>
-  <div class="actions">
-    <button type="button" class="btn ghost" data-act="open_browser" title="Откроется Chrome: войди в hh один раз, вход сохранится">Браузер и вход</button>
-    <button type="button" class="btn ghost" id="letterBtn" title="Общее письмо: прикладывается к каждому отклику">Письмо</button>
-    <button type="button" class="btn ghost" id="logBtn" title="Показать или скрыть журнал">Журнал</button>
-    <button type="button" class="btn danger" data-act="stop" hidden>Остановить</button>
+  <div class="brand"><img src="logo.svg" alt="" width="26" height="26"><span><b>hh</b> AutoApply</span></div>
+  <nav class="tabs segmented" aria-label="Разделы">
+    <button type="button" data-tab="all">Все вакансии <span class="count" id="count-all"></span></button>
+    <button type="button" data-tab="top">Топ вакансий <span class="count" id="count-top"></span></button>
+    <button type="button" data-tab="chats">Чаты <span class="count" id="count-chats"></span></button>
+  </nav>
+  <div class="links">
+    <button type="button" class="link" id="openBrowser" data-job="open_browser" data-busy="Открываю…" data-tip="Откроется Chrome: войди в hh один раз, вход сохранится"><span>Браузер и вход</span></button>
+    <button type="button" class="link" id="letterBtn" data-tip="Письмо по умолчанию: прикладывается к каждому отклику">Письмо</button>
+    <button type="button" class="link" id="skillsBtn" data-tip="Какие навыки чаще всего просят в собранных вакансиях">Анализ требований</button>
+    <button type="button" class="link" id="logBtn" aria-controls="log">Журнал</button>
   </div>
-  <!-- Что сейчас происходит (сбор, отклики, чаты); пока работы нет — скрыто -->
-  <div class="busy idle" role="status" id="busy"><span class="dot"></span><span id="busyText"></span><progress id="stage" aria-label="Ход текущего этапа" hidden></progress></div>
 </header>
 
-<section class="collect">
-  <input id="searchUrl" type="url" placeholder="Ссылка поиска hh.ru с фильтрами">
-  <label class="field" title="hh отдаёт по 20 вакансий на страницу">страниц <input id="pages" type="number" min="1" max="100" value="10"></label>
-  <button type="button" class="btn go" id="collectBtn">Собрать</button>
-  <button type="button" class="btn wipe" id="clearBtn" title="Удалить вакансии, подборку и чаты со всех вкладок. Перед удалением спросит подтверждение">Очистить список</button>
-  <details class="menu">
-    <summary class="btn ghost icon" title="Ещё">⋯</summary>
-    <div class="menu-pop">
-      <button type="button" class="menu-item" id="skillsBtn" title="Какие ключевые навыки чаще всего требуют в собранных вакансиях">Анализ требований</button>
-    </div>
-  </details>
-</section>
-
-<div class="banner captcha" id="captcha" hidden>Пройди капчу в браузере — работа на паузе и продолжится сама</div>
-<div class="banner confirm" id="confirm" hidden>
-  <span id="confirmText">Всё заполнено. Проверь анкету в окне браузера и нажми там «Откликнуться».</span>
+<div class="banner captcha" id="captcha" role="alert" hidden>Пройди капчу в браузере — работа на паузе и продолжится сама</div>
+<div class="banner outdated" id="outdated" role="alert" hidden>Дашборд обновился, а сервер запущен старый. Закрой окно start.bat и запусти start.bat заново</div>
+<div class="banner confirm" id="confirm" role="alert" hidden>
+  <span id="confirmText"></span>
   <button type="button" class="btn" id="skipConfirm">Пропустить вакансию</button>
 </div>
 
-<main>
-  <section class="board">
-    <nav class="tabs" id="tabs">
-      <button type="button" class="tab on" data-tab="all">Все вакансии <b id="c-all"></b></button>
-      <button type="button" class="tab" data-tab="top">Топ вакансий <b id="c-top"></b></button>
-      <button type="button" class="tab" data-tab="simple">Простые <b id="c-simple"></b></button>
-      <button type="button" class="tab" data-tab="chats">Чаты <b id="c-chats"></b></button>
-    </nav>
+<!-- Что сейчас происходит: сбор, отклики, чаты. Пока работы нет — скрыто -->
+<div class="activity" id="activity" role="status" hidden>
+  <span class="dot"></span><span id="activityText"></span>
+  <progress id="activityBar" aria-label="Ход работы" hidden></progress>
+  <button type="button" class="link danger" id="stopBtn">Остановить</button>
+</div>
 
-    <div class="bar" data-bar="all">
-      <input id="q" type="search" placeholder="Поиск: название, компания, навык">
-      <select id="kind" class="pill" title="Вид вакансии">
-        <option value="">Тип вакансии</option>
-        <option value="plain">Без вопросов</option>
-        <option value="quiz">С анкетой</option>
-        <option value="mail">С требованием к письму</option>
-      </select>
-      <select id="salary" class="pill" title="Зарплата">
-        <option value="">Зарплата</option>
-        <option value="yes">Есть ЗП</option>
-        <option value="no">Нет ЗП</option>
-      </select>
-      <select id="place" class="pill" title="Формат работы">
-        <option value="">Формат</option>
-        <option value="remote">Удалённо</option>
-        <option value="office">На месте работодателя</option>
-        <option value="hybrid">Гибрид</option>
-        <option value="none">Формат не указан</option>
-      </select>
-      <button type="button" class="btn ghost small" id="resetFilters" hidden>✕ Сбросить</button>
-      <!-- Метки «свежести»: фильтр и легенда цветов (подсказка при наведении) -->
-      <div class="marks" id="marks" role="group" aria-label="Давно ли висит вакансия"></div>
-    </div>
+<div class="shell">
+  <main>
+    <!-- ==================== Все вакансии ==================== -->
+    <section class="view" id="view-all">
+      <div class="panel">
+        <h2>Сбор</h2>
+        <form class="frame collect" id="collectForm" novalidate>
+          <input id="searchUrl" type="url" aria-label="Ссылка поиска hh.ru" placeholder="Ссылка поиска hh.ru с фильтрами">
+          <div class="stepper" data-tip="hh отдаёт по 20 вакансий на страницу">
+            <button type="button" data-pages="-1" aria-label="Меньше страниц">−</button>
+            <label><input id="pages" type="number" min="1" max="100" value="10" aria-label="Сколько страниц собрать"> стр.</label>
+            <button type="button" data-pages="1" aria-label="Больше страниц">+</button>
+          </div>
+          <button type="submit" class="round green" data-job="collect" data-idle data-busy="Сбор…" aria-label="Собрать" data-tip="Собрать вакансии по ссылке"><svg class="icon"><use href="#i-collect"></use></svg></button>
+          <button type="button" class="round blue" id="applyList" data-job="apply" data-idle data-busy="Отклик…" aria-label="Откликнуться" data-tip="Откликнуться на вакансии из списка. Сначала покажу, что уйдёт, а что нет"><svg class="icon"><use href="#i-apply"></use></svg></button>
+          <button type="button" class="round red" id="clearBtn" data-idle aria-label="Очистить список" data-tip="Очистить список"><svg class="icon"><use href="#i-trash"></use></svg></button>
+        </form>
+      </div>
 
-    <div class="bar stepper" data-bar="top">
-      <div class="step" data-step="1"><span class="num">1</span>
-        <div><div class="step-name">Подборка</div>
-          <div class="step-acts"><button type="button" class="btn" id="topExport" title="Файл с вакансиями и промпт для чата нейронки">Скачать</button>
-            <label class="btn ghost file" title="Ответ нейронки, можно несколько частей сразу">Загрузить<input type="file" id="topImport" accept=".json,.txt" multiple></label></div></div></div>
-      <div class="step" data-step="2"><span class="num">2</span>
-        <div><div class="step-name">Ответы</div>
-          <div class="step-acts"><button type="button" class="btn" id="answersExport" title="Вакансии подборки с анкетой или требованием к письму — для нейронки">Скачать</button>
-            <label class="btn ghost file" title="Ответ нейронки, можно несколько частей сразу">Загрузить<input type="file" id="answersImport" accept=".json,.txt" multiple></label></div></div></div>
-      <div class="step" data-step="3"><span class="num">3</span>
-        <div><div class="step-name">Отклик</div>
-          <div class="step-acts"><select id="applyMode" class="pill" title="Можно переключить прямо во время откликов">
-              <option value="confirm">С подтверждением</option>
-              <option value="auto">Автоматически</option>
+      <div class="browse">
+        <div class="panel">
+          <h2>Фильтры</h2>
+          <div class="frame filters" id="filters">
+            <input id="q" type="search" aria-label="Поиск по вакансиям" placeholder="Поиск" data-tip="Название, компания или навык">
+            <select id="kind" aria-label="Тип вакансии">
+              <option value="">Любой тип</option>
+              <option value="plain">Простые: без анкеты и письма</option>
+              <option value="quiz">С анкетой</option>
+              <option value="mail">С требованием к письму</option>
             </select>
-            <button type="button" class="btn primary" id="topApply">Откликнуться на все</button></div></div></div>
-    </div>
+            <select id="salary" aria-label="Зарплата">
+              <option value="">Любая зарплата</option>
+              <option value="yes">Указана</option>
+              <option value="no">Не указана</option>
+            </select>
+            <select id="place" aria-label="Формат работы">
+              <option value="">Любой формат</option>
+              <option value="remote">Удалённо</option>
+              <option value="hybrid">Гибрид</option>
+              <option value="office">На месте работодателя</option>
+              <option value="none">Не указан</option>
+            </select>
+            <div class="marks" id="marks" role="group" aria-label="Давно ли висит вакансия"></div>
+            <button type="button" class="link" id="resetFilters" hidden>Сбросить фильтры</button>
+          </div>
+        </div>
+        <div class="panel">
+          <h2>Вакансии</h2>
+          <div class="frame cards" id="list"></div>
+          <div class="foot" id="listFoot"></div>
+        </div>
+        <div class="panel">
+          <h2>Вакансия</h2>
+          <article class="frame details" id="details" aria-label="Вакансия"></article>
+        </div>
+      </div>
+    </section>
 
-    <div class="bar" data-bar="simple">
-      <button type="button" class="btn ghost" id="simpleAll">Выбрать все</button>
-      <button type="button" class="btn ghost" id="simpleNone">Снять выбор</button>
-      <span class="hint" id="simpleCount"></span>
-      <span class="sep"></span>
-      <button type="button" class="btn primary" id="simpleApply" disabled>Откликнуться автоматически</button>
-    </div>
+    <!-- ==================== Топ вакансий ==================== -->
+    <section class="view scroll" id="view-top" hidden>
+      <div class="steps">
+        <div class="panel" data-step>
+          <h2>1. Подборка</h2>
+          <div class="frame">
+            <button type="button" class="btn" id="topExport" data-tip="Файл с вакансиями и промпт для чата нейронки">Скачать</button>
+            <label class="btn" data-tip="Ответ нейронки, можно несколько частей сразу">Загрузить<input type="file" id="topImport" accept=".json,.txt" multiple></label>
+          </div>
+        </div>
+        <div class="panel" data-step>
+          <h2>2. Ответы</h2>
+          <div class="frame">
+            <button type="button" class="btn" id="answersExport" data-tip="Вакансии подборки с анкетой или требованием к письму">Скачать</button>
+            <label class="btn" data-tip="Ответ нейронки, можно несколько частей сразу">Загрузить<input type="file" id="answersImport" accept=".json,.txt" multiple></label>
+          </div>
+        </div>
+        <div class="panel" data-step>
+          <h2>3. Отклик</h2>
+          <div class="frame">
+            <div class="segmented" id="applyMode" role="group" aria-label="Кто нажимает «Откликнуться»" data-tip="Можно переключить прямо во время откликов">
+              <button type="button" data-mode="confirm">Подтверждаю</button>
+              <button type="button" data-mode="auto">Автоматически</button>
+            </div>
+            <button type="button" class="btn primary" id="applyTop" data-job="apply" data-idle data-busy="Отклик…"><span>Откликнуться на все</span></button>
+          </div>
+        </div>
+      </div>
+      <div id="picks"></div>
+    </section>
 
-    <div class="bar" data-bar="chats">
-      <button type="button" class="btn" id="chatsScan" title="Прочитать список чатов и разложить по видам. Ничего не открывает">Проверить чаты</button>
-      <button type="button" class="btn primary" id="chatsClose" title="Открыть отказы и автоответы, чтобы они стали прочитанными">Закрыть отказы и автоответы</button>
-      <span class="sep"></span>
-      <button type="button" class="btn ghost" id="chatsRead" title="Открыть чаты «ждут ответа» и прочитать переписку и варианты ответа. На hh они станут прочитанными">Прочитать переписку</button>
-      <button type="button" class="btn ghost" id="chatsExport" title="Файл с чатами и промпт для нейронки — она напишет ответы">Скачать для ответов</button>
-      <label class="btn ghost file" title="Ответ нейронки, можно несколько частей сразу">Загрузить ответы<input type="file" id="chatsImport" accept=".json,.txt" multiple></label>
-      <button type="button" class="btn" id="chatsSend" title="Отправить в чаты hh все сохранённые ответы — перед отправкой покажу список">Отправить ответы</button>
-    </div>
+    <!-- ==================== Чаты ==================== -->
+    <section class="view" id="view-chats" hidden>
+      <div class="toolbar">
+        <button type="button" class="btn primary" id="chatsScan" data-job="chats" data-busy="Проверяю…" data-tip="Прочитать список чатов и разложить по видам. Ничего не открывает"><span>Проверить чаты</span></button>
+        <button type="button" class="btn" id="chatsClose" data-job="chats-close" data-busy="Закрываю…" data-tip="Открыть отказы и автоответы, чтобы они стали прочитанными"><span>Закрыть отказы и автоответы</span></button>
+        <span class="gap"></span>
+        <button type="button" class="btn" id="chatsRead" data-job="chat_read" data-busy="Читаю…" data-tip="Открыть чаты, где ждут ответа, и прочитать переписку. На hh они станут прочитанными"><span>Прочитать переписку</span></button>
+        <button type="button" class="btn" id="chatsExport" data-tip="Файл с чатами и промпт для нейронки — она напишет ответы">Скачать для ответов</button>
+        <label class="btn" data-tip="Ответ нейронки, можно несколько частей сразу">Загрузить ответы<input type="file" id="chatsImport" accept=".json,.txt" multiple></label>
+        <button type="button" class="btn" id="chatsSend" data-job="chat_send" data-busy="Отправляю…" data-tip="Отправить все сохранённые ответы. Перед отправкой покажу список"><span>Отправить ответы</span></button>
+      </div>
+      <div class="browse chats">
+        <div class="panel">
+          <h2>Чаты</h2>
+          <div class="frame" id="chatList"></div>
+        </div>
+        <div class="panel">
+          <h2 id="chatTitle">Переписка</h2>
+          <article class="frame talk" id="chat" aria-label="Переписка"></article>
+        </div>
+      </div>
+    </section>
+  </main>
 
-    <div id="list"></div>
-  </section>
-
-  <aside class="log">
-    <div class="log-head"><h3>Журнал</h3><button type="button" class="btn ghost small" id="logClose" title="Скрыть журнал">✕</button></div>
-    <div id="log"></div>
+  <aside class="log" id="log" aria-label="Журнал" data-level="all" hidden>
+    <header>
+      <b>Журнал</b>
+      <button type="button" class="icon-btn" id="logClose" aria-label="Скрыть журнал"><svg class="icon"><use href="#i-cross"></use></svg></button>
+      <div class="log-levels" role="group" aria-label="Какие записи показать">
+        <button type="button" data-level="all">Все <span></span></button>
+        <button type="button" data-level="warn">Внимание <span></span></button>
+        <button type="button" data-level="error">Ошибки <span></span></button>
+      </div>
+    </header>
+    <div class="log-lines" id="logLines" role="log" tabindex="0" aria-label="Записи журнала"></div>
   </aside>
-</main>
+</div>
 
-<dialog id="letterDlg">
-  <form method="dialog">
-    <h3>Сопроводительное письмо</h3>
-    <p class="hint">Прикладывается к каждому отклику. Исключение — вакансии со своим письмом под требование работодателя.</p>
-    <textarea id="letterText" rows="16"></textarea>
-    <div class="row">
-      <button type="button" class="btn primary" id="letterSave">Сохранить</button>
-      <button type="submit" class="btn ghost" value="close">Закрыть</button>
-      <span class="hint" id="letterInfo"></span>
-    </div>
-  </form>
+<footer class="status"><span class="dot" id="browserDot"></span><span id="statusText"></span></footer>
+
+<!-- ==================== Окна ==================== -->
+<dialog id="askDlg" class="ask" role="alertdialog" aria-labelledby="askTitle">
+  <h3 id="askTitle"></h3>
+  <div id="askBody"></div>
+  <div class="buttons"><button type="button" class="btn" id="askNo"></button><button type="button" class="btn" id="askYes"></button></div>
 </dialog>
 
-<dialog id="skillsDlg">
-  <form method="dialog">
-    <h3 id="skillsTitle">Анализ требований</h3>
-    <p class="hint" id="skillsHint"></p>
-    <div class="row">
-      <input id="skillsFilter" type="search" placeholder="Найти навык">
-      <label class="field">топ <input id="skillsTop" type="number" min="1" max="500" value="20"></label>
-      <button type="button" class="btn primary" id="copySkillsList">Копировать списком</button>
-      <button type="button" class="btn ghost" id="copySkillsComma">Копировать через запятую</button>
-      <button type="submit" class="btn ghost" value="close">Закрыть</button>
-    </div>
-    <div id="skillsTable"></div>
-  </form>
+<dialog id="letterDlg" aria-labelledby="letterTitle">
+  <h3 id="letterTitle">Письмо по умолчанию</h3>
+  <p class="hint">Прикладывается к каждому отклику. Исключение — вакансии, для которых ты или нейронка написали своё письмо.</p>
+  <textarea id="letterText" rows="16" aria-label="Текст письма"></textarea>
+  <div class="buttons"><button type="button" class="btn" data-close>Закрыть</button><button type="button" class="btn primary" id="letterSave">Сохранить</button></div>
 </dialog>
 
-<dialog id="exportDlg">
-  <form method="dialog">
-    <h3 id="exportTitle">Скачано для нейронки</h3>
-    <div id="exportInfo"></div>
-    <ol class="hint">
-      <li>Файлы скачались в «Загрузки» (копия — в папке <code>exports</code>).</li>
-      <li>Открой чат нейронки, прикрепи файл и вставь промпт — он уже скопирован.</li>
-      <li>Ответ сохрани в файл <code>.json</code>. Если ответ пришёл частями, сохрани каждую часть.</li>
-      <li id="exportNext"></li>
-    </ol>
-    <div class="row">
-      <button type="button" class="btn primary" id="copyPrompt">Скопировать промпт ещё раз</button>
-      <button type="submit" class="btn ghost" value="close">Закрыть</button>
-    </div>
-  </form>
+<dialog id="skillsDlg" aria-labelledby="skillsTitle">
+  <h3 id="skillsTitle">Анализ требований</h3>
+  <p class="hint" id="skillsHint"></p>
+  <div class="row">
+    <input id="skillsFilter" type="search" aria-label="Найти навык" placeholder="Найти навык">
+    <label class="hint">Копировать первые <input id="skillsTop" type="number" min="1" max="500" value="20"></label>
+    <button type="button" class="btn" id="skillsCopyList">Списком</button>
+    <button type="button" class="btn" id="skillsCopyComma">Через запятую</button>
+  </div>
+  <div class="skills" id="skillsTable"></div>
+  <div class="buttons"><button type="button" class="btn" data-close>Закрыть</button></div>
 </dialog>
 
-<script src="app.js?v=mail1"></script>
+<dialog id="exportDlg" aria-labelledby="exportTitle">
+  <h3 id="exportTitle"></h3>
+  <div id="exportInfo"></div>
+  <ol>
+    <li>Файлы скачались в «Загрузки» (копия — в папке <code>exports</code>).</li>
+    <li>Открой чат нейронки, прикрепи файл и вставь промпт — он уже скопирован.</li>
+    <li>Ответ сохрани в файл <code>.json</code>. Если ответ пришёл частями, сохрани каждую часть.</li>
+    <li id="exportNext"></li>
+  </ol>
+  <div class="buttons"><button type="button" class="btn" data-close>Закрыть</button><button type="button" class="btn primary" id="copyPrompt">Скопировать промпт ещё раз</button></div>
+</dialog>
+
+<div class="toast" id="toast" role="status"></div>
+<div class="tooltip" id="tooltip" role="tooltip" hidden></div>
 </body>
 </html>

@@ -6,16 +6,16 @@ import json
 import time
 
 from . import db
+from .chats import WAIT_KINDS
 from .config import CONFIG_DIR, load_profile, local_or_example
 from .exchange import EXPORT_DIR, extract_json
 
 PROMPT_FILE = CONFIG_DIR / "промпт-чаты.txt"
-WAITING = ("invite", "question", "unknown")
 
 
 def waiting_chats() -> list[dict]:
     """Чаты, где ждут ответа кандидата: приглашения, вопросы, непонятное — и не закрытые."""
-    return [c for c in db.chats_list() if c["kind"] in WAITING and not c.get("closed_at")]
+    return [c for c in db.chats_list() if c["kind"] in WAIT_KINDS and not c.get("closed_at")]
 
 
 def prompt() -> str:

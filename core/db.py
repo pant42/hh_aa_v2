@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS vacancies (
     status TEXT,
     questions TEXT, questions_status TEXT,
     letter TEXT, apply_note TEXT, llm_summary TEXT,
+    struck INTEGER,  -- вычеркнута кандидатом: видна в списках, но не выгружается и не откликается
     collected_at REAL, applied_at REAL, updated_at REAL
 );
 CREATE TABLE IF NOT EXISTS answer_bank (
@@ -69,9 +70,9 @@ _conn = connect()
 _conn.executescript(SCHEMA)
 # Новые колонки для старых баз
 _cols = {r[1] for r in _conn.execute("PRAGMA table_info(vacancies)")}
-for _c in ("letter_hint", "llm_summary"):
+for _c, _t in (("letter_hint", "TEXT"), ("llm_summary", "TEXT"), ("struck", "INTEGER")):
     if _c not in _cols:
-        _conn.execute(f"ALTER TABLE vacancies ADD COLUMN {_c} TEXT")
+        _conn.execute(f"ALTER TABLE vacancies ADD COLUMN {_c} {_t}")
 # Переписка открытого чата и черновик ответа (вкладка «Чаты» → «Ответ»)
 _ccols = {r[1] for r in _conn.execute("PRAGMA table_info(chats)")}
 for _c, _t in (("thread", "TEXT"), ("options", "TEXT"), ("reply", "TEXT"), ("reply_option", "TEXT"),
@@ -271,10 +272,6 @@ def chats_list():
         for k in ("thread", "options"):
             r[k] = json.loads(r[k]) if r.get(k) else []
     return rows
-
-
-def chat_get(chat_id: str):
-    return next((c for c in chats_list() if c["id"] == str(chat_id)), None)
 
 
 def chat_thread(chat_id: str, messages: list, options: list):

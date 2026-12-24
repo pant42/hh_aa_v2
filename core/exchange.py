@@ -7,7 +7,7 @@ import re
 import time
 
 from . import db
-from .config import CONFIG_DIR, ROOT, load_letter, load_profile, local_or_example
+from .config import CONFIG_DIR, ROOT, load_letter, load_profile, local_or_example, own_letter
 
 EXPORT_DIR = ROOT / "exports"
 PROMPT_FILE = CONFIG_DIR / "промпт-обработка.txt"
@@ -188,7 +188,8 @@ def parse_answer_file(text: str) -> tuple[list, bool]:
     return json.loads(body[:cut] + "]"), True
 
 
-def _empty(a) -> bool:
+def is_empty(a) -> bool:
+    """Нет ответа: пусто или выбран «Свой вариант» без текста."""
     return a in ("", None, []) or (isinstance(a, dict) and not str(a.get("text", "")).strip())
 
 
@@ -198,23 +199,33 @@ def _norm(s) -> str:
 
 def missing_answers(v: dict) -> list[dict]:
     """Обязательные вопросы без ответа. На hh обязательны все вопросы анкеты (кроме нераспознанных)."""
-    return [q for q in v.get("questions") or [] if _empty(q.get("answer")) and q.get("type") != "unknown"]
+    return [q for q in v.get("questions") or [] if is_empty(q.get("answer")) and q.get("type") != "unknown"]
 
 
-def readiness(v: dict) -> tuple[str, str | None]:
+def letter_state(v: dict) -> str:
+    """Письмо под требование ✉: "" — требования нет, default — своего письма нет, уйдёт общее,
+    incomplete — своё есть, но требование не выполняет, ready — выполняет."""
+    if not v.get("letter_hint"):
+        return ""
+    letter = own_letter(v.get("letter"))
+    if not letter:
+        return "default"
+    return "incomplete" if letter_problems(v["letter_hint"], letter) else "ready"
+
+
+def readiness(v: dict, any_letter: bool = False) -> tuple[str, str | None]:
     """Единое правило для всех мест (сбор, ответ нейронки, ручное заполнение, отклик) -> (статус, пометка).
-    ready — можно откликаться; needs_answers — нет ответов на вопросы или письмо не выполняет требование ✉."""
+    ready — можно откликаться; needs_answers — нет ответов на вопросы или письмо не выполняет требование ✉.
+    any_letter=True — кандидат согласился отправить письмо как есть, даже если оно не выполняет требование."""
     if v.get("status") in db.SENT_STATUSES:
         return v["status"], v.get("apply_note")
     missing = missing_answers(v)
     if missing:
         return "needs_answers", f"нет ответа на {len(missing)} вопр."
-    if v.get("letter_hint"):
-        letter = v.get("letter") or ""
-        lost = letter_problems(v["letter_hint"], letter or load_letter())
-        if lost or not letter.strip() or letter.strip() == load_letter().strip():
-            return "needs_answers", "✉ письмо не выполняет требование работодателя" + (
-                f": нет {', '.join('«' + t + '»' for t in lost)}" if lost else "")
+    if not any_letter and letter_state(v) in ("default", "incomplete"):
+        lost = letter_problems(v["letter_hint"], own_letter(v.get("letter")) or load_letter())
+        return "needs_answers", "✉ письмо не выполняет требование работодателя" + (
+            f": нет {', '.join('«' + t + '»' for t in lost)}" if lost else "")
     if v.get("has_tests") and not v.get("questions"):
         return "ready", "анкета соберётся при отклике"
     return "ready", None
@@ -245,7 +256,7 @@ def apply_result(text: str) -> dict:
         # Ответы: по тексту вопроса или по index
         qs = v.get("questions") or []
         for a in r.get("answers") or []:
-            if not isinstance(a, dict) or _empty(a.get("answer")):
+            if not isinstance(a, dict) or is_empty(a.get("answer")):
                 continue
             q = next((x for x in qs if _norm(x["question"]) == _norm(a.get("question"))), None)
             if q is None and str(a.get("index", "")).isdigit() and int(a["index"]) < len(qs):

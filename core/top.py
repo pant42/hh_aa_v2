@@ -3,7 +3,7 @@
 Два пути, результат один — data/agent/picks.json:
   чат (DeepSeek, ChatGPT…) — exports/podborka_*.json + промпт → ответ загружается в дашборд (можно частями);
   ИИ-агент с доступом к папке — читает data/agent/vacancies.json и пишет picks.json сам (AGENT.md).
-Группы: top (5), medium (10), stretch (20), у каждой вакансии — почему подходит и риски.
+Группы: top, medium, stretch — сколько подошло, столько и есть; у каждой вакансии — почему подходит и риски.
 """
 import json
 import time
@@ -14,7 +14,7 @@ from .config import CONFIG_DIR, DATA_DIR, load_profile, load_resumes, local_or_e
 AGENT_DIR = DATA_DIR / "agent"
 VACANCIES_FILE = AGENT_DIR / "vacancies.json"
 PICKS_FILE = AGENT_DIR / "picks.json"
-GROUPS = {"top": 5, "medium": 10, "stretch": 20}  # сколько вакансий в каждой группе
+GROUPS = ("top", "medium", "stretch")
 
 
 def vacancy_card(v: dict, desc_max: int = 1500) -> dict:
@@ -40,8 +40,8 @@ def vacancy_card(v: dict, desc_max: int = 1500) -> dict:
 
 
 def _open_vacancies() -> list[dict]:
-    """Вакансии, на которые ещё не откликались."""
-    return [v for v in db.list_vacancies() if v["status"] not in db.SENT_STATUSES]
+    """Вакансии, на которые ещё не откликались и которые кандидат не вычеркнул."""
+    return [v for v in db.list_vacancies() if v["status"] not in db.SENT_STATUSES and not v.get("struck")]
 
 
 def export_vacancies() -> dict:
@@ -84,8 +84,6 @@ def save_picks(data: dict) -> dict:
                 item = {"id": vid, "why": str(it.get("why", "")).strip(), "risks": str(it.get("risks", "")).strip()}
                 if isinstance(it.get("score"), (int, float)):
                     item["score"] = it["score"]
-                if it.get("struck"):
-                    item["struck"] = True
                 items.append(item)
             else:
                 dropped.append(vid)
@@ -103,24 +101,15 @@ def clear_picks():
         PICKS_FILE.unlink()
 
 
-def strike_pick(vid: str, struck: bool) -> bool:
-    """Вычеркнуть (struck=True) или вернуть вакансию в подборке. Из подборки она не пропадает:
-    вычеркнутые не попадают в экспорт и в кнопки группы, но их можно вернуть."""
+def move_strikes_to_db():
+    """Раньше вычёркивание хранилось в picks.json, теперь это свойство самой вакансии: переносим один раз."""
     p = load_picks()
-    if not p or p.get("error"):
-        return False
-    found = False
-    for g in GROUPS:
-        for it in p.get(g) or []:
-            if str(it.get("id")) == str(vid):
-                if struck:
-                    it["struck"] = True
-                else:
-                    it.pop("struck", None)
-                found = True
-    if found:
+    struck = [it for g in GROUPS for it in p.get(g) or [] if it.pop("struck", None)]
+    for it in struck:
+        if db.get_vacancy(it["id"]):
+            db.update_vacancy(it["id"], struck=1)
+    if struck:
         PICKS_FILE.write_text(json.dumps(p, ensure_ascii=False, indent=1), encoding="utf-8")
-    return found
 
 
 def picks_with_vacancies() -> dict:
@@ -134,7 +123,7 @@ def picks_with_vacancies() -> dict:
         for it in p.get(g) or []:
             v = db.get_vacancy(it["id"])
             if v:
-                items.append({**it, "vacancy": vacancy_card(v, desc_max=0)})
+                items.append({**it, "struck": bool(v.get("struck")), "vacancy": vacancy_card(v, desc_max=0)})
         out[g] = items
     return out
 
@@ -212,8 +201,8 @@ def build_pick_export() -> list[dict]:
 
 
 def merge_picks(docs: list[dict]) -> dict:
-    """Сводит ответы по частям в одну подборку 5 / 10 / 20 по score. Дубли id — берётся лучшая оценка.
-    Лишние top уходят в medium, лишние medium — в stretch; вверх вакансия не поднимается."""
+    """Сводит ответы по частям в одну подборку, внутри группы — по score. Вакансия из нескольких частей
+    попадает в лучшую из своих групп."""
     rank = {g: i for i, g in enumerate(GROUPS)}
     best: dict[str, tuple] = {}
     order = 0
@@ -231,20 +220,13 @@ def merge_picks(docs: list[dict]) -> dict:
                 order += 1
                 if vid not in best or key < best[vid][0]:
                     best[vid] = (key, it)
-    # Группа заполняется своими кандидатами по score; лишние переливаются только ВНИЗ (top → medium → stretch)
-    out, carry = {}, []
-    for g, n in GROUPS.items():
-        pool = sorted(carry + [v for v in best.values() if v[0][0] == rank[g]], key=lambda x: (x[0][1], x[0][2]))
-        out[g] = [it for _, it in pool[:n]]
-        carry = pool[n:]
+    ordered = sorted(best.values(), key=lambda x: x[0])
+    out = {g: [it for key, it in ordered if key[0] == rank[g]] for g in GROUPS}
     summaries = [str(d.get("summary", "")).strip() for d in docs if str(d.get("summary", "")).strip()]
     out["summary"] = "\n".join(dict.fromkeys(summaries))
     out["by"] = next((str(d["by"]) for d in docs if d.get("by")), "нейронка")
     out["generated_at"] = time.strftime("%Y-%m-%d %H:%M")
-    out["_overflow"] = len(carry)
-
-    def total(key):  # сколько вакансий нейронка увидела / оценила, по всем частям; None — модель не указала
-        nums = [d.get(key) for d in docs if isinstance(d.get(key), (int, float))]
-        return int(sum(nums)) if nums else None
-    out["_received"], out["_evaluated"] = total("received"), total("evaluated")
+    # Сколько вакансий нейронка увидела, по всем частям; None — модель не указала
+    received = [d["received"] for d in docs if isinstance(d.get("received"), (int, float))]
+    out["_received"] = int(sum(received)) if received else None
     return out

@@ -1,7 +1,7 @@
 """HH AutoApply v2 — локальный дашборд: http://localhost:8770
 
-Флоу: собрать вакансии → «Топ вакансий» от нейронки → вычеркнуть лишнее → ответы на анкеты →
-«Откликнуться на все» → отклик на «Простые» автоматически. Плюс «Чаты»."""
+Флоу: собрать вакансии → вычеркнуть лишнее → откликнуться на видимые в списке или отобрать с нейронкой
+«Топ вакансий», получить ответы на анкеты и откликнуться на него. Плюс «Чаты»."""
 import json
 import mimetypes
 import os
@@ -24,12 +24,15 @@ from core.pipeline import MODE_RU, Worker  # noqa: E402
 
 PORT = int(os.environ.get("PORT") or 8770)
 WEB = ROOT / "web"
+mimetypes.add_type("text/javascript", ".js")  # в реестре Windows бывает text/plain — модули JS с ним не загружаются
 JOBS = ("open_browser", "collect", "apply", "chats", "chat_read", "chat_send")  # задачи рабочего потока, которые можно запустить из дашборда
+HOSTS = {f"localhost:{PORT}", f"127.0.0.1:{PORT}"}
 worker = Worker()
 
 
 def _startup():
     db.seed_seen()  # старые вакансии — в историю, чтобы узнавать пересозданные
+    top.move_strikes_to_db()
     db.clear_template_letters(load_letter())  # старые копии общего шаблона в вакансиях — правки письма до них не дойдут
     n = db.backfill_letter_hints(letter_req.detect, load_letter())
     if n:
@@ -47,7 +50,7 @@ _startup()
 
 # Поля для списка (без длинных текстов)
 LIST_FIELDS = ["id", "url", "title", "company", "salary_text", "experience", "work_format", "area", "skills",
-               "status", "has_tests", "apply_note", "llm_summary", "applied_at", "collected_at", "letter_hint"]
+               "status", "has_tests", "apply_note", "llm_summary", "applied_at", "collected_at", "letter_hint", "struck"]
 
 
 def list_row(v: dict, fresh: dict) -> dict:
@@ -57,9 +60,8 @@ def list_row(v: dict, fresh: dict) -> dict:
             **fresh,  # метка «новая / поднятая / пересозданная / давно» и даты к ней
             "q_count": len(qs),
             "q_missing": len(exchange.missing_answers(v)),
-            "can_apply": status == "ready",
-            # Простая: без анкеты и без требования к письму — откликаться можно сразу, автоматически
-            "simple": not qs and not v.get("has_tests") and not v.get("letter_hint")}
+            "letter_state": exchange.letter_state(v),
+            "can_apply": status == "ready"}
 
 
 def _texts(b) -> list[str]:
@@ -93,12 +95,25 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(n) or b"{}")
 
+    def _foreign(self) -> bool:
+        """Запрос не от дашборда: чужой сайт, открытый в браузере, не должен читать базу и запускать отклики.
+        У агента и curl заголовка Origin нет — им можно."""
+        origin = self.headers.get("Origin")
+        if self.headers.get("Host") in HOSTS and (origin is None or origin.removeprefix("http://") in HOSTS):
+            return False
+        self._json({"error": "Запрос с чужого сайта отклонён"}, 403)
+        return True
+
     def do_GET(self):
+        if self._foreign():
+            return
         path = self.path.split("?")[0]
         if path == "/api/state":
             after = int((re.search(r"after=(\d+)", self.path) or [0, 0])[1])
+            ap = load_profile()["apply"]
             return self._json({**worker.state(), "applied_today": db.applied_today(), "log": db.log_tail(after),
-                               "apply_mode": worker.apply_mode or load_profile()["apply"].get("mode", "confirm")})
+                               "daily_limit": ap.get("daily_limit", 100),
+                               "apply_mode": worker.apply_mode or ap.get("mode", "confirm")})
         if path == "/api/vacancies":
             rows = db.list_vacancies()
             fresh = freshness.marks(rows)
@@ -125,6 +140,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._file(file, (mimetypes.guess_type(file.name)[0] or "text/plain") + "; charset=utf-8")
 
     def do_POST(self):
+        if self._foreign():
+            return
         path = self.path.split("?")[0]
         try:
             b = self._body()
@@ -140,17 +157,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not docs:
                     return self._json({"error": "В файлах нет подборки: нужен JSON с группами top / medium / stretch"}, 400)
                 merged = top.merge_picks(docs)
-                overflow, received = merged.pop("_overflow"), merged.pop("_received")
-                merged.pop("_evaluated")
+                received = merged.pop("_received")
                 res = top.save_picks(merged)
                 db.log(f"Топ вакансий: подборка из {len(docs)} ответ(ов) нейронки — {res['saved']}"
                        + (f"; нейронка увидела {received}" if received is not None else "")
-                       + (f"; не вошло по score: {overflow}" if overflow else "")
                        + (f"; отброшено неизвестных id: {len(res['dropped_ids'])}" if res["dropped_ids"] else ""), "success")
                 return self._json({**res, "received": received})
-            if path == "/api/top/strike":
-                vid, struck = str(b.get("id", "")), bool(b.get("struck", True))
-                return self._json({"ok": top.strike_pick(vid, struck), "struck": struck})
             if path == "/api/top":  # подборку записывает ИИ-агент (AGENT.md)
                 res = top.save_picks(b)
                 db.log(f"Топ вакансий: подборка от агента — {res['saved']}"
@@ -211,7 +223,7 @@ class Handler(BaseHTTPRequestHandler):
                 db.log(f"Режим откликов: «{MODE_RU[b['mode']]}» — с текущей вакансии", "step")
             worker.apply_mode = b["mode"]
         elif a in JOBS:
-            kw = {k: v for k, v in b.items() if k in ("ids", "mode", "pages", "url", "close", "quick") and v not in (None, [], "")}
+            kw = {k: v for k, v in b.items() if k in ("ids", "mode", "pages", "url", "close", "quick", "any_letter") and v not in (None, [], "")}
             if a == "apply" and not kw.get("ids"):
                 return self._json({"error": "Нет вакансий для отклика"}, 400)
             if a == "collect" and not kw.get("url"):
@@ -226,6 +238,9 @@ class Handler(BaseHTTPRequestHandler):
         v = db.get_vacancy(vid)
         if not v:
             return self._json({"error": "Вакансия не найдена"}, 404)
+        if "struck" in b:  # вычеркнуть или вернуть
+            db.update_vacancy(vid, struck=int(bool(b["struck"])))
+            return self._json({"ok": True})
         if "questions" in b:
             for q in b["questions"]:
                 if q.get("answer_source") == "ты":
@@ -237,7 +252,8 @@ class Handler(BaseHTTPRequestHandler):
         if v["status"] == "failed" and status == "ready":
             status, note = "failed", v.get("apply_note")  # неудачный отклик остаётся отмеченным, повторить можно
         db.update_vacancy(vid, questions=v.get("questions"), letter=v.get("letter"), status=status, apply_note=note)
-        return self._json({"status": status, "note": note, "can_apply": exchange.readiness(v)[0] == "ready"})
+        return self._json({"status": status, "note": note, "letter_state": exchange.letter_state(v),
+                           "q_missing": len(exchange.missing_answers(v))})
 
 
 if __name__ == "__main__":

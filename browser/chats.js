@@ -133,7 +133,6 @@
             const want = key(text);
             return this.thread().messages.slice(-4).some(m => m.me && key(m.text) === want);
         },
-        lastIsMine() { const m = this.thread().messages; return !!(m.length && m[m.length - 1].me); },
 
         _threadGeneric() {
             const leaves = this._leaves();
