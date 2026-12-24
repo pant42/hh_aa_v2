@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>hh AutoApply</title>
 <link rel="icon" href="logo.svg?v=aa" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=dark1">
+<link rel="stylesheet" href="style.css?v=mail2">
 </head>
 <body>
 <header class="top">
@@ -24,12 +24,12 @@
 <section class="collect">
   <input id="searchUrl" type="url" placeholder="Ссылка поиска hh.ru с фильтрами">
   <label class="field" title="hh отдаёт по 20 вакансий на страницу">страниц <input id="pages" type="number" min="1" max="100" value="10"></label>
-  <button type="button" class="btn primary" id="collectBtn">Собрать</button>
+  <button type="button" class="btn go" id="collectBtn">Собрать</button>
+  <button type="button" class="btn wipe" id="clearBtn" title="Удалить вакансии, подборку и чаты со всех вкладок. Перед удалением спросит подтверждение">Очистить список</button>
   <details class="menu">
     <summary class="btn ghost icon" title="Ещё">⋯</summary>
     <div class="menu-pop">
       <button type="button" class="menu-item" id="skillsBtn" title="Какие ключевые навыки чаще всего требуют в собранных вакансиях">Анализ требований</button>
-      <button type="button" class="menu-item danger" id="clearBtn" title="Удалить вакансии, подборку и чаты со всех вкладок">Очистить весь список</button>
     </div>
   </details>
 </section>
@@ -70,6 +70,8 @@
         <option value="none">Формат не указан</option>
       </select>
       <button type="button" class="btn ghost small" id="resetFilters" hidden>✕ Сбросить</button>
+      <!-- Метки «свежести»: фильтр и легенда цветов (подсказка при наведении) -->
+      <div class="marks" id="marks" role="group" aria-label="Давно ли висит вакансия"></div>
     </div>
 
     <div class="bar stepper" data-bar="top">
@@ -162,6 +164,6 @@
   </form>
 </dialog>
 
-<script src="app.js?v=dark1"></script>
+<script src="app.js?v=mail1"></script>
 </body>
 </html>

@@ -9,6 +9,7 @@ from .config import DATA_DIR
 
 DB_PATH = DATA_DIR / "hh.sqlite"
 _lock = threading.RLock()
+DESC_MAX = 4000  # столько символов описания храним
 
 # Колонки, которые хранятся как JSON
 JSON_COLS = {"skills", "requirements", "questions"}
@@ -19,7 +20,7 @@ JSON_COLS = {"skills", "requirements", "questions"}
 #   failed        — отклик не удался (можно повторить)
 #   applied       — отклик отправлен
 #   responded_before — отклик был раньше (видно на hh); в списках не показывается
-#   archived      — после «Очистить весь список»: в списках не показывается, нужен, чтобы не откликнуться повторно
+#   archived      — после «Очистить список»: в списках не показывается, нужен, чтобы не откликнуться повторно
 HIDDEN_STATUSES = ("responded_before", "archived")
 SENT_STATUSES = ("applied", "responded_before", "archived")
 
@@ -46,6 +47,12 @@ CREATE TABLE IF NOT EXISTS chats (
     id TEXT PRIMARY KEY, url TEXT, title TEXT, company TEXT, message TEXT, color TEXT,
     unread INTEGER, kind TEXT, reason TEXT, seen_at REAL, closed_at REAL
 );
+-- История всех встреченных вакансий: переживает «Очистить список», по ней видно пересозданные (core/freshness.py)
+CREATE TABLE IF NOT EXISTS seen (
+    id TEXT PRIMARY KEY, company TEXT, company_key TEXT, title TEXT, area TEXT, description TEXT,
+    created_at REAL, published_at REAL, responses INTEGER, first_seen REAL, last_seen REAL
+);
+CREATE INDEX IF NOT EXISTS seen_company ON seen (company_key);
 CREATE TABLE IF NOT EXISTS log (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, level TEXT, msg TEXT
 );
@@ -127,8 +134,55 @@ def list_vacancies() -> list[dict]:
         return [_decode(r) for r in rows]
 
 
+# ---------------- история вакансий ----------------
+SEEN_FIELDS = ("company", "company_key", "title", "area", "description", "created_at", "published_at", "responses")
+
+
+LEGAL_FORMS = {"ооо", "оао", "зао", "пао", "ао", "ип"}
+
+
+def company_key(name) -> str:
+    """«ООО АФЛТ-Системс» со страницы и «АФЛТ-Системс» из выдачи — одна компания."""
+    words = re.findall(r"\w+", (name or "").lower())
+    return " ".join([w for w in words if w not in LEGAL_FORMS] or words)
+
+
+def see_vacancies(items: list[dict]):
+    """Запоминает вакансии в истории. Пустые поля не затирают то, что уже известно."""
+    now = time.time()
+    with _lock:
+        for it in items:
+            d = {**it, "company_key": company_key(it.get("company"))}
+            vals = [d.get(k) or None for k in SEEN_FIELDS]
+            _conn.execute(
+                f"INSERT INTO seen (id, {', '.join(SEEN_FIELDS)}, first_seen, last_seen) "
+                f"VALUES (?, {', '.join('?' * len(SEEN_FIELDS))}, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+                + ", ".join(f"{k}=COALESCE(excluded.{k}, seen.{k})" for k in SEEN_FIELDS) + ", last_seen=excluded.last_seen",
+                [str(it["id"]), *vals, it.get("collected_at") or now, it.get("collected_at") or now])
+        _conn.commit()
+
+
+def seen_by(column: str, values) -> list[dict]:
+    """Записи истории, у которых column (id или company_key) входит в values."""
+    values, out = [v for v in set(values) if v], []
+    with _lock:
+        for i in range(0, len(values), 500):  # у SQLite есть предел на число параметров
+            part = values[i:i + 500]
+            out += [dict(r) for r in _conn.execute(f"SELECT * FROM seen WHERE {column} IN ({','.join('?' * len(part))})", part)]
+    return out
+
+
+def seed_seen() -> int:
+    """Вакансии, собранные до появления истории, — в историю (один раз, повторно ничего не меняет)."""
+    with _lock:
+        rows = [dict(r) for r in _conn.execute("SELECT id, company, title, area, description, collected_at FROM vacancies "
+                                               "WHERE id NOT IN (SELECT id FROM seen)")]
+    see_vacancies(rows)
+    return len(rows)
+
+
 def clear_all() -> int:
-    """«Очистить весь список»: вакансии и чаты удаляются. Отправленные отклики остаются невидимой отметкой
+    """«Очистить список»: вакансии и чаты удаляются. Отправленные отклики остаются невидимой отметкой
     (archived) — иначе следующий сбор предложил бы откликнуться на них снова. -> сколько вакансий убрано из списков."""
     with _lock:
         n = _conn.execute(f"SELECT COUNT(*) FROM vacancies WHERE status NOT IN ({', '.join('?' * len(HIDDEN_STATUSES))})",
@@ -151,7 +205,8 @@ def clear_template_letters(template: str) -> int:
 def backfill_letter_hints(detect, template: str = "") -> int:
     """Пересчитывает требования к письму по сохранённому описанию при каждом запуске — так исправления детектора
     доходят и до уже собранных вакансий. Не трогаем вакансии, где уже есть письмо от нейронки (не шаблон):
-    там требование могла найти сама нейронка. -> сколько отметок изменилось."""
+    там требование могла найти сама нейронка. У длинных описаний найденное при сборе не трогаем: в базе только их начало,
+    а кодовое слово часто в самом конце. -> сколько отметок изменилось."""
     changed = 0
     with _lock:
         rows = _conn.execute("SELECT id, description, letter_hint, letter FROM vacancies").fetchall()
@@ -159,6 +214,8 @@ def backfill_letter_hints(detect, template: str = "") -> int:
             if letter and letter.strip() != template.strip():
                 continue
             new = detect(desc or "")
+            if old and len(desc or "") >= DESC_MAX:
+                continue
             if new != (old or "") or old is None:
                 _conn.execute("UPDATE vacancies SET letter_hint=? WHERE id=?", (new, vid))
                 changed += old is not None and new != old

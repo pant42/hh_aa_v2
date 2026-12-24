@@ -71,7 +71,30 @@
     function initialState(doc) {
         const t = doc.querySelector('#HH-Lux-InitialState');
         if (!t) return {};
-        try { return JSON.parse(t.textContent || t.innerHTML); } catch (e) { return {}; }
+        let json = t.textContent;
+        if (!json) {  // <template>: текст доступен только через innerHTML, где «&» записан как «&amp;»
+            const a = document.createElement('textarea');
+            a.innerHTML = t.innerHTML;
+            json = a.value;
+        }
+        try { return JSON.parse(json); } catch (e) { return {}; }
+    }
+
+    // Дата hh (строка ISO или {"$": ISO}) -> секунды
+    const seconds = t => { const ms = Date.parse((t && t.$) || t || ''); return ms ? ms / 1000 : null; };
+
+    // Данные выдачи: id -> компания, настоящая дата создания, дата публикации (обновляется при поднятии), отклики
+    function searchMeta(doc) {
+        const out = {};
+        for (const v of (initialState(doc).vacancySearchResult || {}).vacancies || []) {
+            out[v.vacancyId] = {
+                company: (v.company && (v.company.visibleName || v.company.name)) || '',
+                area: (v.area && v.area.name) || '',
+                created_at: seconds(v.creationTime), published_at: seconds(v.publicationTime),
+                responses: v.totalResponsesCount || null,
+            };
+        }
+        return out;
     }
 
     // {from, to, currencyCode, gross} -> «от 150 000 до 200 000 ₽ за месяц, до вычета налогов» (формат как на сайте)
@@ -85,7 +108,7 @@
     }
 
     window.HHCollect = {
-        // Одна страница выдачи -> [{id, url, title, responded}]
+        // Одна страница выдачи -> [{id, url, title, responded, company, area, created_at, published_at, responses}]
         async searchPage(url) {
             const r = await load(url);
             if (r.captcha || r.error) return r;
@@ -94,7 +117,7 @@
 
         // Карточки выдачи из документа (загруженного или открытой страницы)
         cards(doc = document) {
-            const out = [], seen = new Set();
+            const out = [], seen = new Set(), meta = searchMeta(doc);
             for (const card of qsa(SEL.card, doc)) {
                 const a = qs(SEL.cardTitle, card);
                 if (!a) continue;
@@ -103,7 +126,7 @@
                 const id = vacancyIdFromUrl(abs.pathname);
                 if (!id || seen.has(id)) continue;
                 seen.add(id);
-                out.push({ id, url: abs.origin + '/vacancy/' + id, title: text(a), responded: isRespondedCard(card) });
+                out.push({ id, url: abs.origin + '/vacancy/' + id, title: text(a), responded: isRespondedCard(card), ...meta[id] });
             }
             return out;
         },
@@ -123,6 +146,7 @@
             const st = initialState(doc);
             const s = (st.applicantVacancyResponseStatuses || {})[id] || {};
             const sv = s.shortVacancy || {};
+            const full = (st.vacancyView || {}).vacancyFull || {};
             const tests = s.test && typeof s.test.hasTests === 'boolean' ? s.test.hasTests
                 : (m => (m ? m[1] === 'true' : null))(r.html.match(/(?:"|&#34;|&quot;)hasTests(?:"|&#34;|&quot;)\s*:\s*(true|false)/));
             return {
@@ -139,6 +163,9 @@
                     requirements: requirements(desc),
                     description: blockText(desc),
                     has_tests: tests,
+                    created_at: seconds(sv.creationTimeIso),
+                    published_at: seconds(sv.publicationTimeIso || (full.vacancy || {}).publicationTimeIso),
+                    responses: (full.extraVacancyFields || {}).totalResponsesCount || null,
                 },
             };
         },

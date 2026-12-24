@@ -124,6 +124,10 @@ class Worker:
                     break
                 self.browser.wait(delay)
 
+        # Даты и число откликов есть уже в выдаче: история и метки обновляются и у вакансий, собранных раньше
+        db.see_vacancies([{**it, "company": it.get("company"), "description": None} for it in found.values()])
+        if found and not any(it.get("created_at") for it in found.values()):
+            db.log("⚠ В выдаче не нашлось дат создания — метки «новая / поднятая / давно» не обновятся", "warn")
         new = [it for it in found.values() if it["id"] not in known and not it["responded"]]
         for it in found.values():
             if it["responded"] and it["id"] not in known:
@@ -152,9 +156,10 @@ class Worker:
                 failed += 1
                 continue
             v = r["data"]
+            fresh = {k: v.pop(k, None) or it.get(k) for k in ("created_at", "published_at", "responses")}
             full = v.get("description") or ""
             v["letter_hint"] = letter_req.detect(full)  # «напишите в письме слово …» часто в самом конце
-            v["description"] = full[:4000]
+            v["description"] = full[:db.DESC_MAX]
             if v["letter_hint"]:
                 db.log(f"  ✉ {v.get('title')}: требование к письму — {v['letter_hint'][:120]}", "warn")
             v["salary_from_net"], v["salary_to_net"] = parse_salary(v.get("salary_text"))
@@ -175,6 +180,7 @@ class Worker:
             if v.get("status") != "responded_before":
                 v["status"], v["apply_note"] = exchange.readiness(v)
             db.upsert_vacancy(v)
+            db.see_vacancies([{**v, **fresh}])
             if v.get("status") == "responded_before":
                 on_page += 1
             else:

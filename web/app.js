@@ -170,15 +170,41 @@ const FILTERS = {
   salary: { yes: r => !!r.salary_text, no: r => !r.salary_text },
   place: { remote: r => /удал/i.test(r.work_format || ''), office: r => /на месте/i.test(r.work_format || ''), hybrid: r => /гибрид/i.test(r.work_format || ''), none: r => !r.work_format },
 };
+// Метка «свежести» (core/freshness.py) -> название и пояснение; цвет — рамка слева у карточки (.m-<метка> в style.css)
+const MARKS = {
+  new: ['Новая', 'Создана не больше 7 дней назад. Похоже, действительно ищут сейчас'],
+  raised: ['Поднятая', 'Создана от недели до 2 месяцев назад, дату публикации обновили. На hh выглядит новее, чем есть'],
+  recreated: ['Пересозданная', 'У этой компании уже была вакансия почти с тем же текстом под другим номером'],
+  long: ['Давно', 'Создана больше 60 дней назад. Может висеть для вида или для сбора резюме, но бывает, что ищут редкого специалиста'],
+  none: ['Без метки', 'Дата создания неизвестна (появится, когда вакансия снова встретится при сборе) или вакансию давно не поднимали'],
+};
+const markOf = r => r.mark || 'none';
+const marksOn = new Set();   // выбранные метки; пусто — видны все
+function renderMarks() {
+  $('#marks').innerHTML = Object.entries(MARKS).map(([m, [name, tip]]) => {
+    const n = rows.filter(r => markOf(r) === m).length;
+    return n || m !== 'none' || marksOn.has(m) ? `<button type="button" class="mark-chip m-${m}" data-mark="${m}" data-tip="${esc(tip)}" aria-pressed="${marksOn.has(m)}">${name} <b>${n}</b></button>` : '';
+  }).join('');
+}
+const dayText = ts => new Date(ts * 1000).toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit', year: '2-digit' });
+function markHTML(r) {
+  const parts = [r.created_at && `создана ${dayText(r.created_at)}`, r.published_at && `поднята ${dayText(r.published_at)}`,
+    r.twins && `${plural(r.twins, 'похожая была', 'похожие были', 'похожих было')} раньше`,
+    r.responses && plural(r.responses, 'отклик', 'отклика', 'откликов')].filter(Boolean);
+  const m = markOf(r);
+  if (m === 'none' && !parts.length) return '';
+  return `<div class="vac-mark m-${m}" title="${esc(MARKS[m][1])}">${m === 'none' ? '' : `<b>${MARKS[m][0]}</b>`}${parts.length ? `<span>${parts.join(' · ')}</span>` : ''}</div>`;
+}
 function syncFilters() {
   let any = !!$('#q').value.trim();
   for (const id of Object.keys(FILTERS)) { const on = !!$('#' + id).value; $('#' + id).classList.toggle('on', on); any ||= on; }
-  $('#resetFilters').hidden = !any;
+  $('#resetFilters').hidden = !any && !marksOn.size;
+  renderMarks();
 }
 const passFilters = r => Object.entries(FILTERS).every(([id, f]) => !f[$('#' + id).value] || f[$('#' + id).value](r));
 function renderAll() {
   const q = $('#q').value.trim().toLowerCase();
-  const list = rows.filter(r => passFilters(r) && (!q || [r.title, r.company, ...(r.skills || [])].join(' ').toLowerCase().includes(q)));
+  const list = rows.filter(r => passFilters(r) && (!marksOn.size || marksOn.has(markOf(r))) && (!q || [r.title, r.company, ...(r.skills || [])].join(' ').toLowerCase().includes(q)));
   if (!rows.length) return empty('Вакансий пока нет. Войди в hh через «Браузер и вход», вставь ссылку поиска и нажми «Собрать»');
   return list.length ? `<div class="cards">${list.map(r => cardHTML(r)).join('')}</div>` : empty('Ничего не найдено');
 }
@@ -219,6 +245,12 @@ function renderSimple(list) {
 // анкета или ✉ сами говорят, что надо заполнить
 // Подсказка по наведению — CSS-попап из data-tip
 const ico = (cls, sym, tip) => `<span class="ico ${cls}" data-tip="${esc(tip)}">${sym}</span>`;
+// Красный конверт: работодатель что-то просит в письме. В подсказке — фраза из описания, по которой мы это поняли
+function mailIcon(r) {
+  if (!r.letter_hint) return '';
+  const why = r.letter_hint.length > 280 ? r.letter_hint.slice(0, 280).replace(/\s\S*$/, '') + '…' : r.letter_hint;
+  return ico('t-mail', '✉\uFE0E', `Требования к письму\nПочему так решили, в описании есть фраза:\n«${why}»`);
+}
 function vacancyStatus(r) {
   const [tone, label] = isApplied(r) ? ['good', 'Отклик отправлен']
     : r.status === 'failed' ? ['bad', 'Ошибка отклика']
@@ -245,7 +277,7 @@ function salaryHTML(t) {
 function cardHTML(r, { pick = null, rank = 0, select = false } = {}) {
   const sub = [r.company, r.experience, r.work_format, r.area].filter(Boolean).map(esc).join(' · ');
   const notes = [r.llm_summary, r.status !== 'ready' && r.apply_note].filter(Boolean).map(esc).join(' · ');
-  const cls = ['vac', open.has(r.id) && 'expanded', isApplied(r) && 'done', pick?.struck && 'struck', select && chosen.has(r.id) && 'sel'].filter(Boolean).join(' ');
+  const cls = ['vac', 'm-' + markOf(r), open.has(r.id) && 'expanded', isApplied(r) && 'done', pick?.struck && 'struck', select && chosen.has(r.id) && 'sel'].filter(Boolean).join(' ');
   const lead = select ? `<input type="checkbox" class="choose" ${chosen.has(r.id) ? 'checked' : ''} aria-label="Выбрать">`
     : rank ? `<span class="rank">${rank}</span>` : '<span></span>';
   const side = salaryHTML(r.salary_text)
@@ -253,8 +285,9 @@ function cardHTML(r, { pick = null, rank = 0, select = false } = {}) {
   return `<div class="${cls}" data-id="${esc(r.id)}">
     <div class="vac-head">
       ${lead}
-      <div><div class="vac-title">${esc(r.title)}</div>
+      <div><div class="vac-title">${mailIcon(r)}${esc(r.title)}</div>
         <div class="vac-sub">${sub}</div>
+        ${markHTML(r)}
         ${pick?.why ? `<div class="why"><i>+</i>${esc(pick.why)}</div>` : ''}${pick?.risks ? `<div class="risk"><i>−</i>${esc(pick.risks)}</div>` : ''}
         ${notes ? `<div class="vac-sub">${notes}</div>` : ''}</div>
       <div class="vac-side">${side}${vacancyStatus(r)}</div>
@@ -426,6 +459,12 @@ document.addEventListener('click', async e => {
   if (t.closest('.menu-item')) t.closest('.menu').open = false;
   if (t.dataset.act) return api('/api/action', { action: t.dataset.act });
   if (t.dataset.tab) { tab = t.dataset.tab; store.set('tab', tab); return render(); }
+  if (t.closest('[data-mark]')) {
+    const m = t.closest('[data-mark]').dataset.mark;
+    marksOn.has(m) ? marksOn.delete(m) : marksOn.add(m);
+    render();
+    return $(`#marks [data-mark="${m}"]`)?.focus({ preventScroll: true });
+  }
   const card = t.closest('#list .vac');
   if (!card) return;
   const id = card.dataset.id;
@@ -486,6 +525,7 @@ document.addEventListener('change', e => {
 $('#q').oninput = render;
 $('#resetFilters').onclick = () => {
   $('#q').value = '';
+  marksOn.clear();
   for (const id of Object.keys(FILTERS)) { $('#' + id).value = ''; store.set('f-' + id, ''); }
   render();
 };

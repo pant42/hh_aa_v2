@@ -175,7 +175,8 @@ body.log-off .log { display: none; }
 .ico { position: relative; display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%;
   font-size: 11px; font-weight: 700; line-height: 1; cursor: help; }
 .ico.t-quiz { background: color-mix(in srgb, var(--info) 20%, transparent); color: var(--info); }
-.ico.t-mail { background: color-mix(in srgb, var(--bad) 18%, transparent); color: var(--bad); }
+.ico.t-mail { width: 22px; height: 18px; margin-right: 8px; border-radius: 4px; background: var(--brand); color: #fff; font-size: 14px; vertical-align: 1px; }
+.ico.t-mail[data-tip]::after { white-space: pre-line; }
 .ico.s-failed { background: var(--bad); color: #fff; }
 .ico.s-applied { background: color-mix(in srgb, var(--good) 18%, transparent); color: var(--good); }
 .ico[data-tip]::after { content: attr(data-tip); position: absolute; left: -6px; top: calc(100% + 8px); z-index: 20;
@@ -289,6 +290,9 @@ input:not([type=checkbox],[type=radio]), textarea, select.pill { background-colo
 .status { flex-wrap: wrap; }
 .collect > :is(input,button), .field input { height: 40px; }
 .collect #collectBtn { min-width: 104px; justify-content: center; }
+.btn.go, .btn.go:hover { background: var(--good); color: #000; font-weight: 600; }
+.btn.wipe, .btn.wipe:hover { background: var(--brand); color: #fff; font-weight: 600; }
+.btn.go:hover, .btn.wipe:hover { filter: brightness(1.1); }
 .busy { --signal: var(--good); color: var(--text); padding: 5px 0; white-space: normal; }
 .busy.waiting { --signal: var(--mid); }
 .busy.offline { --signal: var(--bad); }
@@ -307,7 +311,7 @@ input:not([type=checkbox],[type=radio]), textarea, select.pill { background-colo
 #log > div { padding: 6px 0; overflow-wrap: anywhere; }
 #log:empty::before { content: 'Здесь появится история действий'; }
 .vac.done .vac-head { opacity: 1; }
-.vac:has(.vac-body) > .vac-head { background: var(--panel-2); box-shadow: inset 3px 0 #f34559; }
+.vac:has(.vac-body) > .vac-head { background: var(--panel-2); }
 .vac-head { padding-block: 15px; }
 .vac-head:has(> span:first-child:empty) { grid-template-columns: minmax(0,1fr) auto; }
 .vac-head > span:first-child:empty { display: none; }
@@ -319,6 +323,24 @@ input:not([type=checkbox],[type=radio]), textarea, select.pill { background-colo
 .mid { color: var(--mid); }
 .vac-title, .vac-body, .vac-sub { overflow-wrap: anywhere; }
 .detail-title { display: none; }
+
+/* Метки «свежести»: цвет один и тот же у рамки карточки, подписи и кнопки фильтра */
+.m-new { --mark: #4bd394; } .m-raised { --mark: #f2d64b; } .m-recreated { --mark: #ff8f3f; } .m-long { --mark: #f0435a; } .m-none { --mark: #5b5e68; }
+.vac { border-left: 4px solid var(--mark); }
+.vac-mark { display: flex; flex-wrap: wrap; gap: 0 8px; margin-top: 2px; font-size: 13px; color: var(--muted); }
+.vac-mark b { font-weight: 600; color: var(--mark); }
+.marks { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 6px; }
+.mark-chip { position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--panel); color: var(--muted); font-size: 13px; cursor: pointer; }
+.mark-chip::before { content: ''; width: 4px; height: 14px; border-radius: 2px; background: var(--mark); }
+.mark-chip b { font-weight: 500; }
+.mark-chip:hover { color: var(--text); }
+.mark-chip[aria-pressed=true] { border-color: var(--mark); color: var(--text); background: color-mix(in srgb, var(--mark) 14%, var(--panel)); }
+.mark-chip::after { content: attr(data-tip); position: absolute; left: 0; top: calc(100% + 8px); z-index: 20; width: max-content; max-width: 280px;
+  padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); text-align: left; line-height: 1.4;
+  box-shadow: var(--shadow); pointer-events: none; visibility: hidden; }
+.mark-chip:hover::after, .mark-chip:focus-visible::after { visibility: visible; }
+@media (max-width: 640px) { .mark-chip { position: static; } .marks { position: relative; } }
 @media (min-width: 1060px) {
   body.log-off #list.browse:has(.vac-body):not(:has(.expanded ~ .expanded)) { position: relative; }
   body.log-off #list.browse:has(.vac-body):not(:has(.expanded ~ .expanded)) > .cards {

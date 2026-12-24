@@ -18,7 +18,7 @@ for _s in (sys.stdout, sys.stderr):  # консоль Windows (cp1251) не до
         _s.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError):
         pass
-from core import chat_reply, db, exchange, letter_req, top  # noqa: E402
+from core import chat_reply, db, exchange, freshness, letter_req, top  # noqa: E402
 from core.config import load_letter, load_profile, own_letter, ROOT, save_letter  # noqa: E402
 from core.pipeline import MODE_RU, Worker  # noqa: E402
 
@@ -29,6 +29,7 @@ worker = Worker()
 
 
 def _startup():
+    db.seed_seen()  # старые вакансии — в историю, чтобы узнавать пересозданные
     db.clear_template_letters(load_letter())  # старые копии общего шаблона в вакансиях — правки письма до них не дойдут
     n = db.backfill_letter_hints(letter_req.detect, load_letter())
     if n:
@@ -49,10 +50,11 @@ LIST_FIELDS = ["id", "url", "title", "company", "salary_text", "experience", "wo
                "status", "has_tests", "apply_note", "llm_summary", "applied_at", "collected_at", "letter_hint"]
 
 
-def list_row(v: dict) -> dict:
+def list_row(v: dict, fresh: dict) -> dict:
     qs = v.get("questions") or []
     status, _ = exchange.readiness(v)
     return {**{k: v.get(k) for k in LIST_FIELDS},
+            **fresh,  # метка «новая / поднятая / пересозданная / давно» и даты к ней
             "q_count": len(qs),
             "q_missing": len(exchange.missing_answers(v)),
             "can_apply": status == "ready",
@@ -98,7 +100,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({**worker.state(), "applied_today": db.applied_today(), "log": db.log_tail(after),
                                "apply_mode": worker.apply_mode or load_profile()["apply"].get("mode", "confirm")})
         if path == "/api/vacancies":
-            return self._json([list_row(v) for v in db.list_vacancies()])
+            rows = db.list_vacancies()
+            fresh = freshness.marks(rows)
+            return self._json([list_row(v, fresh[v["id"]]) for v in rows])
         if path.startswith("/api/vacancy/"):
             return self._json(db.get_vacancy(path.rsplit("/", 1)[1]))
         if path == "/api/top":

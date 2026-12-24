@@ -83,9 +83,21 @@ def _required_tokens(hint: str) -> list[str]:
     return out
 
 
+# Частые просьбы, выполнение которых видно без нейронки: (о чём просят, как выглядит в письме, что написать в пометке)
+_SUM = r"\d{2,3}[\s\u00a0.]?\d{3}(?![\d-])"
+_ASKS = [
+    (re.compile(r"зарплат|заработн\w*\s+плат|(?<![а-яё])з/?п(?![а-яё])|уров\w*\s+доход|желаем\w*\s+доход|salary", re.I),
+     re.compile(_SUM + r"\s*(₽|р(?![а-яё])|руб|на\s+руки|net|gross)|\d{2,3}\s*(тыс|т\.?\s?р|[кk](?![а-яёa-z]))"
+                r"|(?<![а-яё])(от|до|зарплат\w*|ожидани\w*)[^\d+]{0,15}" + _SUM, re.I), "сумма зарплаты"),
+    (re.compile(r"телеграм|telegram|(?<![а-яё])тг(?![а-яё])", re.I), re.compile(r"(?<![\w.])@\w{4,}|t\.me/\w+", re.I), "ник в Telegram"),
+]
+
+
 def letter_problems(hint: str, letter: str) -> list[str]:
+    """Чего не хватает в письме: кодовой фразы, суммы зарплаты, ника в Telegram."""
     norm = lambda s: re.sub(r"\s+", " ", s or "").strip().lower()
-    return [t for t in _required_tokens(hint or "") if norm(t) not in norm(letter)]
+    return [t for t in _required_tokens(hint or "") if norm(t) not in norm(letter)] + [
+        name for ask, done, name in _ASKS if ask.search(hint or "") and not done.search(letter or "")]
 
 
 def build_export(ids: list[str]) -> list[dict]:
